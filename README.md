@@ -13,11 +13,13 @@
   </p>
 </div>
 
+**v2026.12.19-macos** · Apple Silicon · macOS 27.0+ · [Release notes / 更新说明](https://github.com/AlexanderLee-lab/Sunshine/releases/tag/v2026.12.19-macos)
+
 > **About this Fork / 关于本分支**
 >
-> This repository is a **GPL-3.0 fork** of [LizardByte/Sunshine](https://github.com/LizardByte/Sunshine) with substantial **macOS (Apple Silicon / macOS 14+)** adaptations for headless remote desktop and streaming: on-demand virtual display (30/60/90/120/144 Hz auto-matching), VideoToolbox & connection-latency optimizations, a native zero-polling menu bar shell, bidirectional file clipboard transfer, an IPP/CUPS printer bridge, and a self-contained one-click installer/rollback package. See **[README-macOS.md](README-macOS.md)** for English details.
+> This repository is a **GPL-3.0 fork** of [LizardByte/Sunshine](https://github.com/LizardByte/Sunshine) with substantial **macOS (Apple Silicon / macOS 27+)** adaptations for headless remote desktop and streaming: on-demand virtual display (30/60/90/120/144 Hz auto-matching), VideoToolbox & connection-latency optimizations, a native zero-polling menu bar shell, bidirectional file clipboard transfer, an IPP/CUPS printer bridge, and a self-contained one-click installer/rollback package. See **[README-macOS.md](README-macOS.md)** for English details.
 >
-> 本仓库基于上游 [LizardByte/Sunshine](https://github.com/LizardByte/Sunshine)（延续 **GPL-3.0** 协议）做了大量 **macOS（Apple Silicon / macOS 14+）深度适配与功能扩展**：内置按需无头虚拟显示器（自动适配横屏分辨率及 30/60/90/120/144 Hz 刷新率）、Apple Silicon 连接与硬件编码提速、零后台轮询原生菜单栏控制壳、双向文件剪贴板流式传输、Mac IPP/CUPS 打印桥，以及自包含一键安装与回退包。中文详情请见 **[README-macOS.zh-CN.md](README-macOS.zh-CN.md)**，预编译安装包请在 **[Releases](https://github.com/AlexanderLee-lab/Sunshine/releases)** 页面下载。
+> 本仓库基于上游 [LizardByte/Sunshine](https://github.com/LizardByte/Sunshine)（延续 **GPL-3.0** 协议）做了大量 **macOS（Apple Silicon / macOS 27+）深度适配与功能扩展**：内置按需无头虚拟显示器（自动适配横屏分辨率及 30/60/90/120/144 Hz 刷新率）、Apple Silicon 连接与硬件编码提速、零后台轮询原生菜单栏控制壳、双向文件剪贴板流式传输、Mac IPP/CUPS 打印桥，以及自包含一键安装与回退包。中文详情请见 **[README-macOS.zh-CN.md](README-macOS.zh-CN.md)**，预编译安装包请在 **[Releases](https://github.com/AlexanderLee-lab/Sunshine/releases)** 页面下载。
 
 ---
 

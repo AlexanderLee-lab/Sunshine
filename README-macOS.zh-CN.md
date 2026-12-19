@@ -2,7 +2,11 @@
 
 [English](README-macOS.md) | [简体中文](README-macOS.zh-CN.md)
 
-本仓库基于上游开源项目 [LizardByte/Sunshine](https://github.com/LizardByte/Sunshine)（延续 **GPL-3.0** 开源协议），围绕 **Apple Silicon（M 系列芯片，macOS 14+）无头远程桌面与低延迟串流** 做了大量深度适配与功能扩展。
+本仓库基于上游开源项目 [LizardByte/Sunshine](https://github.com/LizardByte/Sunshine)（延续 **GPL-3.0** 开源协议），围绕 **Apple Silicon（M 系列芯片，macOS 27+）无头远程桌面与低延迟串流** 做了大量深度适配与功能扩展。
+
+## v2026.12.19-macos
+
+本版合入上游 30662b32。VideoToolbox 使用双倍时间线和双帧并行改善 4K60 编码，支持 HDR10，修复音频丢失和屏幕采集启动失败。预编译包要求 Apple Silicon 和 macOS 27.0 或更高版本。
 
 ---
 
@@ -58,7 +62,7 @@
 
 ## 环境要求与注意事项
 
-- **系统要求**：Apple Silicon（M1/M2/M3/M4）Mac，**macOS 14.0 及以上**。
+- **系统要求**：Apple Silicon（M series）Mac，**macOS 27.0 及以上**。
 - **私有接口说明**：虚拟显示器依赖苹果私有 CoreGraphics 接口 `CGVirtualDisplay`，macOS 大版本升级后如遇异常，请先运行 `~/Library/Application Support/RemoteDisplay/bin/remote-display --check` 检查可用性。
 - **自行编译打包**：按上游方式完成 macOS CMake 编译后，可运行 `tools/mac-remote-display/package/build-package.sh <cmake-build-dir> <output-dir>` 生成自包含安装包（可通过 `SUNSHINE_BREW_PREFIX`、`QT_DIR`、`SUNSHINE_CODESIGN_IDENTITY` 指定工具链与签名证书）。
 

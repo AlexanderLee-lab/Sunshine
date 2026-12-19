@@ -19,6 +19,7 @@ LABELS="local.remotedisplay.shell local.remotedisplay.sunshine local.remotedispl
 [ "$(uname -m)" = arm64 ] || { echo "需要 Apple 芯片的 Mac。" >&2; exit 1; }
 (cd "$HERE" && shasum -a 256 -c SHA256SUMS.txt >/dev/null) || { echo "安装包文件校验不通过，请重新解压。" >&2; exit 1; }
 
+[ "$(sw_vers -productVersion | cut -d. -f1)" -ge 27 ] || { echo "This package requires macOS 27.0 or later."; exit 1; }
 OWNER_WAS_RUNNING=0
 pgrep -f "$RD/bin/remote-display" >/dev/null 2>&1 && OWNER_WAS_RUNNING=1
 if [ "$OWNER_WAS_RUNNING" = 1 ] && [ "$YES" != "--yes" ]; then

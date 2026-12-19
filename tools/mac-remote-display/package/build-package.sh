@@ -70,7 +70,7 @@ sh "$TOOLS/build-shell.sh" "$STAGE/RemoteDisplay/SunshineShell.app" >/dev/null
 cp "$TOOLS"/launchd/*.template "$STAGE/launchd/"
 cp "$HERE/install.sh" "$HERE/rollback.sh" "$HERE/安装说明.md" "$STAGE/"
 chmod +x "$STAGE/install.sh" "$STAGE/rollback.sh"
-git -C "$REPO" log -1 --format='commit %H%nbranch %D%ndate %ci' > "$STAGE/VERSION.txt"
+git -C "$REPO" log -1 --format='commit %H' > "$STAGE/VERSION.txt"
 (cd "$STAGE" && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 shasum -a 256 > SHA256SUMS.txt)
 
 echo "== zip"

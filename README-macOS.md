@@ -4,6 +4,10 @@
 
 This fork is built on top of [LizardByte/Sunshine](https://github.com/LizardByte/Sunshine) (distributed under **GPL-3.0**) and adds a focused set of macOS host adaptations designed for daily **headless Mac mini / Apple Silicon** remote desktop and low-latency streaming with Moonlight.
 
+## v2026.12.19-macos
+
+This build integrates upstream 30662b32. VideoToolbox uses a doubled timeline and two frames in flight for 4K60. It adds HDR10 support, fixes audio loss and retries failed screen capture starts. The binaries require Apple Silicon and macOS 27.0 or later.
+
 ---
 
 ## Upstream vs. This Fork
@@ -58,7 +62,7 @@ This fork is built on top of [LizardByte/Sunshine](https://github.com/LizardByte
 
 ## Requirements & Notes
 
-- **Hardware / OS**: Apple Silicon Mac (M1/M2/M3/M4), **macOS 14.0+**.
+- **Hardware / OS**: Apple Silicon Mac (M series), **macOS 27.0+**.
 - **Private API notice**: `remote-display` uses Apple's private `CGVirtualDisplay` CoreGraphics API. After major macOS upgrades, verify compatibility with `~/Library/Application Support/RemoteDisplay/bin/remote-display --check`.
 - **Building from source**: Follow upstream CMake instructions on macOS, then package with `tools/mac-remote-display/package/build-package.sh <cmake-build-dir> <output-dir>` (configure `SUNSHINE_BREW_PREFIX`, `QT_DIR`, and `SUNSHINE_CODESIGN_IDENTITY` as needed).
 
