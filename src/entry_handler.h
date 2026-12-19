@@ -36,8 +36,7 @@ void launch_ui(const std::optional<std::string> &path = std::nullopt);
  */
 namespace args {
   /**
-   * @brief Set the Web UI credentials or display command usage.
-   * @details Prints usage and leaves stored credentials untouched when fewer than two arguments are supplied or either of the first two arguments is `help`.
+   * @brief Reset the user credentials.
    * @param name The name of the program.
    * @param argc The number of arguments.
    * @param argv The arguments.
@@ -45,7 +44,7 @@ namespace args {
    * creds("sunshine", 2, {"new_username", "new_password"});
    * @examples_end
    *
-   * @return Process exit code.
+   * @return Process exit code from updating the stored credentials.
    */
   int creds(const char *name, int argc, char *argv[]);
 

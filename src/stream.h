@@ -15,6 +15,15 @@
 #include "crypto.h"
 #include "video.h"
 
+namespace file_transfer {
+  struct offer_t;
+  struct pull_request_t;
+}
+
+namespace rtsp_stream {
+  struct launch_session_t;
+}
+
 namespace stream {
   constexpr auto VIDEO_STREAM_PORT = 9;  ///< GameStream base-port offset used for the video UDP stream.
   constexpr auto CONTROL_PORT = 10;  ///< GameStream base-port offset used for the control channel.
@@ -95,4 +104,14 @@ namespace stream {
      */
     const std::string &client_cert(session_t &session);
   }  // namespace session
+
+  /**
+   * @brief Broadcast a host-side file offer to active paired sessions.
+   */
+  void publish_file_offer(const file_transfer::offer_t &offer);
+
+  /**
+   * @brief Send a one-time request for a client-side file chunk.
+   */
+  bool send_file_pull(const file_transfer::pull_request_t &request);
 }  // namespace stream

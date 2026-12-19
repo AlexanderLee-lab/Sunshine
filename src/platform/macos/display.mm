@@ -5,7 +5,6 @@
 
 // standard includes
 #include <algorithm>
-#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
@@ -58,8 +57,22 @@ namespace platf {
       return display_id;
     }
 
-    OSType videotoolbox_pixel_format(const video::config_t &config, bool is_hdr) {
-      const auto colorspace {video::colorspace_from_client_config(config, is_hdr)};
+    /**
+     * @brief YCbCr matrix matching the stream's negotiated colorspace.
+     */
+    CFStringRef capture_color_matrix(const video::config_t &config) {
+      switch (video::colorspace_from_client_config(config, false).colorspace) {
+        case video::colorspace_e::rec601:
+          return kCVImageBufferYCbCrMatrix_ITU_R_601_4;
+        case video::colorspace_e::rec709:
+          return kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+        default:
+          return kCVImageBufferYCbCrMatrix_ITU_R_2020;
+      }
+    }
+
+    OSType videotoolbox_pixel_format(const video::config_t &config) {
+      const auto colorspace {video::colorspace_from_client_config(config, false)};
       return colorspace.bit_depth == 10 ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     }
 
@@ -93,16 +106,27 @@ namespace platf {
      *
      * @param sample_buffer Sample buffer received from the capture backend.
      * @param img Image object to populate.
+     * @param lock_base_address Whether to lock the pixel buffer base address for CPU reads.
      * @return `true` when the sample buffer contained a usable pixel buffer.
      */
-    bool process_frame(CMSampleBufferRef sample_buffer, img_t *img) {
+    bool process_frame(CMSampleBufferRef sample_buffer, img_t *img, bool lock_base_address = true) {
       auto pixel_buffer = CMSampleBufferGetImageBuffer(sample_buffer);
       if (!pixel_buffer) {
         return false;
       }
 
+      static logging::min_max_avg_periodic_logger<double> frame_age_logger {debug, "SCCapture: frame age at arrival", "ms"};
+      static logging::min_max_avg_periodic_logger<double> lock_time_logger {debug, "SCCapture: pixel buffer lock", "ms"};
+      const CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample_buffer);
+      if (CMTIME_IS_NUMERIC(pts)) {
+        frame_age_logger.collect_and_log(CMTimeGetSeconds(CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), pts)) * 1000.0);
+      }
+      const auto lock_start = std::chrono::steady_clock::now();
       auto new_sample_buffer = std::make_shared<av_sample_buf_t>(sample_buffer);
-      auto new_pixel_buffer = std::make_shared<av_pixel_buf_t>(new_sample_buffer->buf);
+      auto new_pixel_buffer = std::make_shared<av_pixel_buf_t>(new_sample_buffer->buf, lock_base_address);
+      if (lock_base_address) {
+        lock_time_logger.collect_and_log(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - lock_start).count());
+      }
 
       auto av_img = (av_img_t *) img;
 
@@ -114,11 +138,20 @@ namespace platf {
 
       av_img->sample_buffer = new_sample_buffer;
       av_img->pixel_buffer = new_pixel_buffer;
-      img->data = new_pixel_buffer->data();
+      const bool planar = CVPixelBufferIsPlanar(new_pixel_buffer->buf);
+      if (new_pixel_buffer->locked) {
+        // ScreenCaptureKit pads between NV12 planes, so pass each plane's own address.
+        img->data = planar ? static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(new_pixel_buffer->buf, 0)) : new_pixel_buffer->data();
+        img->chroma = planar ? static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(new_pixel_buffer->buf, 1)) : nullptr;
+      } else {
+        img->data = nullptr;
+        img->chroma = nullptr;
+      }
+      img->chroma_pitch = planar ? (int) CVPixelBufferGetBytesPerRowOfPlane(new_pixel_buffer->buf, 1) : 0;
 
       img->width = (int) CVPixelBufferGetWidth(new_pixel_buffer->buf);
       img->height = (int) CVPixelBufferGetHeight(new_pixel_buffer->buf);
-      img->row_pitch = CVPixelBufferIsPlanar(new_pixel_buffer->buf) ?
+      img->row_pitch = planar ?
                          (int) CVPixelBufferGetBytesPerRowOfPlane(new_pixel_buffer->buf, 0) :
                          (int) CVPixelBufferGetBytesPerRow(new_pixel_buffer->buf);
       img->pixel_pitch = img->row_pitch / img->width;
@@ -195,24 +228,17 @@ namespace platf {
        * @brief Wrap a capture controller.
        *
        * @param capture Controller owned by the display; it must outlive the adapter.
-       * @param display_id CoreGraphics display identifier for HDR transition checks.
-       * @param initial_hdr Whether this display initialized in HDR mode.
-       * @param watch_hdr_changes Whether to poll for runtime HDR toggles.
        */
-      sc_frame_source_t(SCCapture *capture, CGDirectDisplayID display_id, bool initial_hdr, bool watch_hdr_changes):
-          capture(capture),
-          display_id(display_id),
-          initial_hdr(initial_hdr),
-          watch_hdr_changes(watch_hdr_changes),
-          last_hdr_check(std::chrono::steady_clock::now()) {
+      explicit sc_frame_source_t(SCCapture *capture):
+          capture(capture) {
       }
 
       ~sc_frame_source_t() override {
         release_frame_signal();
       }
 
-      bool start(bool cursor_visible) override {
-        if (![capture captureVideoWithCursor:cursor_visible]) {
+      bool start() override {
+        if (![capture captureVideo]) {
           BOOST_LOG(error) << "SCCapture failed to start the capture stream"sv;
           return false;
         }
@@ -227,44 +253,12 @@ namespace platf {
         return true;
       }
 
-      [[nodiscard]] bool hdr_start_failed() const override {
-        return capture.hdrStartFailed;
-      }
-
-      void update_cursor_visibility(bool cursor_visible) override {
-        [capture updateCursorVisibility:cursor_visible];
-      }
-
       void wait_frame(std::chrono::nanoseconds timeout) override {
         dispatch_semaphore_wait(frame_signal, dispatch_time(DISPATCH_TIME_NOW, timeout.count()));
       }
 
       [[nodiscard]] bool stopped() const override {
-        if (capture.streamFailed) {
-          return true;
-        }
-
-        if (watch_hdr_changes) {
-          const auto now = std::chrono::steady_clock::now();
-          if (now - last_hdr_check >= 1s) {
-            last_hdr_check = now;
-            if (display_helpers::is_display_hdr(display_id) != initial_hdr) {
-              hdr_changed = true;
-              return true;
-            }
-          }
-        }
-
-        return false;
-      }
-
-      /**
-       * @brief Report whether capture detected a runtime SDR/HDR capability transition.
-       *
-       * @return `true` when the captured display changed between SDR and HDR while streaming.
-       */
-      [[nodiscard]] bool hdr_state_changed() const {
-        return hdr_changed;
+        return capture.streamFailed;
       }
 
       CMSampleBufferRef copy_latest_sample_buffer() override {
@@ -288,11 +282,6 @@ namespace platf {
       }
 
       SCCapture *capture;  ///< Borrowed capture controller.
-      CGDirectDisplayID display_id;  ///< Captured display ID for HDR change checks.
-      bool initial_hdr;  ///< HDR mode active when this display was initialized.
-      bool watch_hdr_changes;  ///< Whether runtime HDR toggles should trigger reinit.
-      mutable std::chrono::steady_clock::time_point last_hdr_check;  ///< Timestamp of the most recent HDR poll.
-      mutable bool hdr_changed {false};  ///< Set when an SDR<->HDR transition was detected.
       dispatch_semaphore_t frame_signal {};  ///< Frame-arrival semaphore, retained while the stream runs.
     };
   }  // namespace
@@ -303,17 +292,19 @@ namespace platf {
   struct av_display_t: public display_t {
     AVVideo *av_capture {};  ///< AV capture.
     CGDirectDisplayID display_id {};  ///< Display ID.
+    bool lock_cpu_pixels {true};  ///< Lock captured pixel buffers for CPU read access.
     std::unique_ptr<display_device::DisplayPowerGuardInterface> display_power_guard;  ///< Display power guard.
 
     ~av_display_t() override {
       [av_capture release];
     }
 
-    capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, const std::atomic<bool> *cursor) override {
-      FrameCallbackBlock frame_callback = ^(CMSampleBufferRef sampleBuffer) {
+    capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) override {
+      const bool lock_pixels = lock_cpu_pixels;
+      auto signal = [av_capture capture:^(CMSampleBufferRef sampleBuffer) {
         const auto frame_timestamp = frame_timestamp_from_pts(sampleBuffer);
         auto new_sample_buffer = std::make_shared<av_sample_buf_t>(sampleBuffer);
-        auto new_pixel_buffer = std::make_shared<av_pixel_buf_t>(new_sample_buffer->buf);
+        auto new_pixel_buffer = std::make_shared<av_pixel_buf_t>(new_sample_buffer->buf, lock_pixels);
 
         std::shared_ptr<img_t> img_out;
         if (!pull_free_image_cb(img_out)) {
@@ -348,12 +339,12 @@ namespace platf {
         }
 
         return true;
-      };
-      const bool completed = [av_capture capture:frame_callback
-                                cursorVisibility:^BOOL {
-                                  return cursor->load();
-                                }];
-      return completed ? capture_e::ok : capture_e::capture_error;
+      }];
+
+      // FIXME: We should time out if an image isn't returned for a while
+      dispatch_semaphore_wait(signal, DISPATCH_TIME_FOREVER);
+
+      return capture_e::ok;
     }
 
     /**
@@ -373,6 +364,7 @@ namespace platf {
      */
     std::unique_ptr<avcodec_encode_device_t> make_avcodec_encode_device(pix_fmt_e pix_fmt) override {
       if (pix_fmt == pix_fmt_e::yuv420p) {
+        lock_cpu_pixels = true;
         av_capture.pixelFormat = kCVPixelFormatType_32BGRA;
 
         return std::make_unique<avcodec_encode_device_t>();
@@ -435,6 +427,7 @@ namespace platf {
      * @return Constructed VideoToolbox encode device object.
      */
     std::unique_ptr<vt_encode_device_t> make_vt_encode_device(pix_fmt_e pix_fmt) override {
+      lock_cpu_pixels = false;
       auto *capture = av_capture;
       return vt::make_encode_device(
         pix_fmt,
@@ -454,9 +447,7 @@ namespace platf {
   struct sc_display_t: public display_t {
     SCCapture *sc_capture {};  ///< ScreenCaptureKit capture controller.
     CGDirectDisplayID display_id {};  ///< Display ID.
-    std::optional<SS_HDR_METADATA> hdr_metadata;  ///< Snapshotted HDR metadata when initialized in HDR mode.
-    bool watch_hdr_changes {false};  ///< Whether runtime HDR toggles should trigger display reinitialization.
-    std::shared_ptr<std::atomic<bool>> capture_started {std::make_shared<std::atomic<bool>>(false)};  ///< Set once shared capture begins.
+    bool lock_cpu_pixels {true};  ///< Lock captured pixel buffers for CPU read access.
     std::unique_ptr<display_device::DisplayPowerGuardInterface> display_power_guard;  ///< Display power guard.
 
     ~sc_display_t() override {
@@ -464,21 +455,26 @@ namespace platf {
       [sc_capture release];
     }
 
-    capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, const std::atomic<bool> *cursor) override {
-      capture_started->store(true, std::memory_order_release);
-      sc_frame_source_t source {sc_capture, display_id, is_hdr(), watch_hdr_changes};
+    capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) override {
+      sc_frame_source_t source {sc_capture};
       auto &policy = sckit::backend_policy();
+      const bool lock_pixels = lock_cpu_pixels;
 
-      const auto status = sckit::run_capture_loop(source, policy, push_captured_image_cb, pull_free_image_cb, process_frame, SCKIT_FRAME_POLL_INTERVAL, *cursor);
+      const auto status = sckit::run_capture_loop(
+        source,
+        policy,
+        push_captured_image_cb,
+        pull_free_image_cb,
+        [lock_pixels](CMSampleBufferRef sample_buffer, img_t *img) {
+          return process_frame(sample_buffer, img, lock_pixels);
+        },
+        SCKIT_FRAME_POLL_INTERVAL
+      );
       if (status == capture_e::reinit) {
-        if (policy.hdr_capture_failed()) {
-          BOOST_LOG(warning) << "SCCapture HDR stream could not be started; reinitializing capture in SDR"sv;
-        } else if (policy.stream_start_failed()) {
+        if (policy.stream_start_failed()) {
           BOOST_LOG(warning) << "SCCapture stream could not be started; reinitializing capture on AVFoundation"sv;
-        } else if (source.hdr_state_changed()) {
-          BOOST_LOG(info) << "Display HDR state changed; reinitializing capture"sv;
         } else {
-          BOOST_LOG(warning) << "SCCapture stream failed; reinitializing capture"sv;
+          BOOST_LOG(warning) << "SCCapture stream stopped unexpectedly; reinitializing capture"sv;
         }
       }
       return status;
@@ -501,7 +497,10 @@ namespace platf {
      */
     std::unique_ptr<avcodec_encode_device_t> make_avcodec_encode_device(pix_fmt_e pix_fmt) override {
       if (pix_fmt == pix_fmt_e::yuv420p) {
-        sc_capture.pixelFormat = kCVPixelFormatType_32BGRA;
+        lock_cpu_pixels = true;
+        // ScreenCaptureKit converts to NV12 on the GPU; the software encoder then only
+        // deinterleaves chroma instead of converting BGRA on the CPU.
+        sc_capture.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 
         return std::make_unique<avcodec_encode_device_t>();
       } else {
@@ -517,50 +516,17 @@ namespace platf {
      * @return Constructed VideoToolbox encode device object.
      */
     std::unique_ptr<vt_encode_device_t> make_vt_encode_device(pix_fmt_e pix_fmt) override {
+      lock_cpu_pixels = false;
       auto *capture = sc_capture;
-      const bool hdr_capture = is_hdr();
-      std::weak_ptr<std::atomic<bool>> started_wp = capture_started;
       return vt::make_encode_device(
         pix_fmt,
-        [capture, started_wp](int width, int height) {
-          if (const auto started = started_wp.lock(); !started || !started->load(std::memory_order_acquire)) {
-            [capture setFrameWidth:width frameHeight:height];
-          }
+        [capture](int width, int height) {
+          [capture setFrameWidth:width frameHeight:height];
         },
-        [capture, hdr_capture, started_wp](int pixel_format) {
-          if (const auto started = started_wp.lock(); started && started->load(std::memory_order_acquire)) {
-            return;
-          }
-          if (hdr_capture && pixel_format != kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange) {
-            return;
-          }
+        [capture](int pixel_format) {
           capture.pixelFormat = pixel_format;
         }
       );
-    }
-
-    /**
-     * @brief Report whether this display initialized with HDR capture active.
-     *
-     * @return `true` when HDR metadata was snapshotted during display initialization.
-     */
-    bool is_hdr() override {
-      return hdr_metadata.has_value();
-    }
-
-    /**
-     * @brief Read static HDR metadata for the captured macOS display.
-     *
-     * @param metadata Output structure populated with static HDR metadata.
-     * @return `true` when HDR metadata was written to `metadata`.
-     */
-    bool get_hdr_metadata(SS_HDR_METADATA &metadata) override {
-      std::memset(&metadata, 0, sizeof(metadata));
-      if (!hdr_metadata) {
-        return false;
-      }
-      metadata = *hdr_metadata;
-      return true;
     }
 
     /**
@@ -599,8 +565,12 @@ namespace platf {
       BOOST_LOG(debug) << "Unable to create display sleep prevention assertion"sv;
     }
 
-    // Default to main display
-    CGDirectDisplayID display_id = CGMainDisplayID();
+    // Default to our virtual screen when no physical screen is online, else the main display.
+    // Another tool's virtual screen can be the main one then, but its size follows that tool.
+    CGDirectDisplayID display_id = display_helpers::headless_display_id();
+    if (!display_id) {
+      display_id = CGMainDisplayID();
+    }
 
     if (const auto configured_display_id {parse_display_id(display_name)}) {
       display_id = *configured_display_id;
@@ -626,11 +596,10 @@ namespace platf {
     // Prefer ScreenCaptureKit: it composites the cursor into frames server-side, which avoids
     // an AVCaptureScreenInput bug where a hidden cursor never reappears in the captured frames.
     if (@available(macOS 14.0, *)) {
-      // A stream start failure steers only this rebuild to AVFoundation; the next display tries
-      // ScreenCaptureKit again.
-      if (sckit::backend_policy().take_stream_start_failure()) {
-        BOOST_LOG(info) << "SCCapture stream failed to start; using AVFoundation for this display"sv;
-      } else if ([SCCapture isAvailable]) {
+      auto &policy = sckit::backend_policy();
+      if (policy.stream_start_failed()) {
+        BOOST_LOG(info) << "ScreenCaptureKit disabled after a stream start failure; using AVFoundation"sv;
+      } else if (policy.prefer_sckit([SCCapture isAvailable])) {
         auto display = std::make_shared<sc_display_t>();
         display->display_id = display_id;
         display->display_power_guard = std::move(display_power_guard);
@@ -640,22 +609,12 @@ namespace platf {
           display->width = display->sc_capture.frameWidth;
           display->height = display->sc_capture.frameHeight;
           display_helpers::init_display_geometry(*display, display_id);
+          display->sc_capture.colorMatrix = capture_color_matrix(config);
 
           if (hwdevice_type == platf::mem_type_e::videotoolbox) {
-            const bool hdr_fallback {sckit::backend_policy().take_hdr_capture_failure_for(hwdevice_type, config.dynamicRange)};
-            const bool want_hdr {display_helpers::should_capture_hdr(hdr_fallback, config.dynamicRange)};
-            if (want_hdr) {
-              SS_HDR_METADATA metadata {};
-              if (display_helpers::get_display_hdr_metadata(display_id, metadata)) {
-                display->hdr_metadata = metadata;
-              }
-            }
-            const bool hdr_active {want_hdr && display->is_hdr()};
-            display->watch_hdr_changes = want_hdr && display_helpers::supports_hdr_capture();
-            const auto pixel_format {videotoolbox_pixel_format(config, hdr_active)};
+            const auto pixel_format {videotoolbox_pixel_format(config)};
             [display->sc_capture setFrameWidth:config.width frameHeight:config.height];
             display->sc_capture.pixelFormat = pixel_format;
-            display->sc_capture.hdrEnabled = hdr_active ? YES : NO;
           }
 
           return display;
@@ -683,7 +642,7 @@ namespace platf {
     display->height = display->av_capture.frameHeight;
 
     if (hwdevice_type == platf::mem_type_e::videotoolbox) {
-      const auto pixel_format {videotoolbox_pixel_format(config, false)};
+      const auto pixel_format {videotoolbox_pixel_format(config)};
       [display->av_capture setFrameWidth:config.width frameHeight:config.height];
       display->av_capture.pixelFormat = pixel_format;
     }
@@ -711,10 +670,15 @@ namespace platf {
   /**
    * @brief Report whether encoder backends should be probed again before streaming.
    *
-   * @return Always `true` because macOS GPU changes are not tracked by this backend.
+   * @return `false` on Apple silicon where hardware media engines are fixed, `true` otherwise.
    */
   bool needs_encoder_reenumeration() {
-    // We don't track GPU state, so we will always reenumerate. Fortunately, it is fast on macOS.
+#if defined(__arm64__) || defined(__aarch64__)
+    // Apple silicon uses an integrated media engine whose capabilities do not change at runtime.
+    return false;
+#else
+    // Intel Macs may hot-plug eGPUs, so re-enumerate encoders before starting a stream.
     return true;
+#endif
   }
 }  // namespace platf

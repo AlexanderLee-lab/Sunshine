@@ -1,10 +1,27 @@
 # macos specific target definitions
 
+add_executable(sunshine-display-mode tools/mac-remote-display/session-mode.m)
+target_compile_options(sunshine-display-mode PRIVATE -fobjc-arc)
+target_link_libraries(sunshine-display-mode PRIVATE "-framework Foundation" "-framework CoreGraphics")
+add_dependencies(sunshine sunshine-display-mode)
+
+add_executable(sunshine-status tools/mac-remote-display/status.m)
+target_compile_options(sunshine-status PRIVATE -fobjc-arc)
+target_link_libraries(sunshine-status PRIVATE "-framework AVFoundation" "-framework Cocoa" "-framework CoreGraphics" "-framework VideoToolbox")
+add_dependencies(sunshine sunshine-status)
+
 if (SUNSHINE_BUILD_HOMEBREW)
     target_link_options(sunshine PRIVATE LINKER:-sectcreate,__TEXT,__info_plist,${APPLE_PLIST_FILE})
 else()
+    set_target_properties(sunshine-display-mode PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/${CMAKE_PROJECT_NAME}.app/Contents/MacOS")
+    set_target_properties(sunshine-status PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/${CMAKE_PROJECT_NAME}.app/Contents/MacOS")
+
     # .app build
+    # Qt plugins retain @rpath dependencies after deployment into the bundle.
     set_target_properties(sunshine PROPERTIES
+            INSTALL_RPATH "@executable_path/../Frameworks"
             OUTPUT_NAME "${CMAKE_PROJECT_NAME}"
             MACOSX_BUNDLE_BUNDLE_NAME "${CMAKE_PROJECT_NAME}"
             MACOSX_BUNDLE_GUI_IDENTIFIER "${PROJECT_FQDN}"

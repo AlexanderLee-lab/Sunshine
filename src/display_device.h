@@ -28,6 +28,31 @@ namespace rtsp_stream {
 }
 
 namespace display_device {
+#ifdef __APPLE__
+  /**
+   * @brief Configure the sole managed virtual display before capture.
+   * @param width Negotiated desktop width.
+   * @param height Negotiated desktop height.
+   * @return True if the managed display handles this configuration.
+   */
+  /** @brief Consecutive mismatched checks before the stream guard restores the client's size. */
+  inline constexpr int headless_guard_confirmations {2};
+  /** @brief Most restores per stream; afterwards the guard leaves the screen to the other program. */
+  inline constexpr int headless_guard_max_corrections {3};
+  /** @brief Shortest time between two restore requests. */
+  inline constexpr std::chrono::seconds headless_guard_cooldown {10};
+
+  /**
+   * @brief Decide whether the stream guard restores the client's desktop size now.
+   * @param consecutive_mismatches Checks in a row that found another size.
+   * @param corrections Restores already made for this stream.
+   * @param since_last_request Time since the last size request.
+   */
+  bool headless_guard_should_correct(int consecutive_mismatches, int corrections, std::chrono::seconds since_last_request);
+
+  bool configure_headless_display(int width, int height, int fps = 0);
+#endif
+
   /**
    * @brief Initialize the implementation and perform the initial state recovery (if needed).
    * @param persistence_filepath File location for reading/saving persistent state.

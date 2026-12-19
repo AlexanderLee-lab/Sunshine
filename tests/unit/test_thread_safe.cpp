@@ -16,6 +16,36 @@
 static_assert(!std::is_convertible_v<std::uint32_t, safe::queue_t<int>>);
 
 /**
+ * @brief Observers borrow a live object without starting an idle service.
+ */
+TEST(ThreadSafeShared, BorrowDoesNotConstructInactiveStorage) {
+  int starts = 0;
+  int stops = 0;
+  auto shared = safe::make_shared<int>(
+    [&starts](int &value) {
+      value = ++starts;
+      return 0;
+    },
+    [&stops](int &) {
+      ++stops;
+    }
+  );
+  EXPECT_FALSE(shared.ref_if_active());
+  EXPECT_EQ(starts, 0);
+  {
+    auto owner = shared.ref();
+    auto borrow = shared.ref_if_active();
+    ASSERT_TRUE(borrow);
+    EXPECT_EQ(*borrow.get(), 1);
+    owner.release();
+    EXPECT_EQ(stops, 0);
+  }
+  EXPECT_EQ(stops, 1);
+  EXPECT_FALSE(shared.ref_if_active());
+  EXPECT_EQ(starts, 1);
+}
+
+/**
  * @brief Const event inspection observes state transitions without consuming the pending value.
  */
 TEST(ThreadSafeEvent, ConstPeekPreservesPendingValuesAcrossStateChanges) {
@@ -93,32 +123,6 @@ TEST(ThreadSafeQueue, DropsQueuedItemsByDefaultAtCapacity) {
   const auto value = queue.pop();
   ASSERT_TRUE(value);
   EXPECT_EQ(*value, 3);
-}
-
-TEST(ThreadSafeQueue, CountsItemsLostAtCapacity) {
-  safe::queue_t<int> dropping {2};
-  ASSERT_TRUE(dropping.raise(1));
-  ASSERT_TRUE(dropping.raise(2));
-  EXPECT_EQ(dropping.take_dropped(), 0U);
-  ASSERT_TRUE(dropping.raise(3));  // clears 1 and 2
-  EXPECT_EQ(dropping.take_dropped(), 2U);
-  EXPECT_EQ(dropping.take_dropped(), 0U);
-
-  safe::queue_t<int> rejecting {1, safe::queue_t<int>::overflow_policy_e::reject};
-  ASSERT_TRUE(rejecting.raise(1));
-  EXPECT_FALSE(rejecting.raise(2));
-  EXPECT_FALSE(rejecting.raise(3));
-  EXPECT_EQ(rejecting.take_dropped(), 2U);
-}
-
-TEST(ThreadSafeQueue, UsesTheRequestedMailQueueBound) {
-  const auto mailbox = std::make_shared<safe::mail_raw_t>();
-  const auto queue = mailbox->queue<int>("queue", 2);
-  ASSERT_TRUE(queue->raise(1));
-  ASSERT_TRUE(queue->raise(2));
-  EXPECT_EQ(queue->take_dropped(), 0U);
-  ASSERT_TRUE(queue->raise(3));
-  EXPECT_EQ(queue->take_dropped(), 2U);
 }
 
 TEST(ThreadSafeQueue, RejectsItemsAfterStop) {

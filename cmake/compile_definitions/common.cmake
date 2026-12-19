@@ -1,6 +1,10 @@
 # common compile definitions
 # this file will also load platform specific definitions
 
+# Older nanors submodules expose the 8-bit Reed-Solomon limit as DATA_SHARDS_MAX.
+# Keep Sunshine's protocol-level name available until the dependency exports it.
+list(APPEND SUNSHINE_DEFINITIONS RS8_DATA_SHARDS_MAX=255)
+
 list(APPEND SUNSHINE_COMPILE_OPTIONS -Wall -Wno-sign-compare)
 # Wall - enable all warnings
 # Werror - treat warnings as errors
@@ -68,7 +72,7 @@ elseif(UNIX)
 endif()
 
 # libvirtualhid
-CPMGetPackage(libvirtualhid)
+add_subdirectory("${CMAKE_SOURCE_DIR}/third-party/libvirtualhid")
 list(APPEND SUNSHINE_EXTERNAL_LIBRARIES libvirtualhid::libvirtualhid)
 list(APPEND PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/platform/virtualhid_input.h"
@@ -106,9 +110,7 @@ if(WIN32)
     # add_nvenc_sdk_implementation: args = `target_name`, `sdk_version`, `sdk_include_dir`
     function(add_nvenc_sdk_implementation target_name sdk_version sdk_include_dir)
         add_library(${target_name} OBJECT ${NVENC_IMPLEMENTATION_SOURCES})
-        target_include_directories(${target_name} BEFORE PRIVATE
-                "${CMAKE_SOURCE_DIR}"
-                "${sdk_include_dir}")
+        target_include_directories(${target_name} BEFORE PRIVATE "${sdk_include_dir}")
         target_compile_definitions(${target_name} PRIVATE
                 NVENC_FACTORY_SUFFIX=${sdk_version}
                 NVENC_NAMESPACE=nvenc_${sdk_version}
@@ -133,13 +135,13 @@ endif()
 list(APPEND PLATFORM_TARGET_FILES ${NVENC_SOURCES})
 
 set(SUNSHINE_TARGET_FILES
-        "${moonlight-common-c_SOURCE_DIR}/src/Input.h"
-        "${moonlight-common-c_SOURCE_DIR}/src/Rtsp.h"
-        "${moonlight-common-c_SOURCE_DIR}/src/RtspParser.c"
-        "${moonlight-common-c_SOURCE_DIR}/src/Video.h"
-        "${moonlight-common-c_SOURCE_DIR}/nanors/deps/obl/oblas_common.c"
-        "${moonlight-common-c_SOURCE_DIR}/nanors/deps/obl/oblas_lite.c"
-        "${moonlight-common-c_SOURCE_DIR}/nanors/rs.c"
+        "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/src/Input.h"
+        "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/src/Rtsp.h"
+        "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/src/RtspParser.c"
+        "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/src/Video.h"
+        "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/nanors/deps/obl/oblas_common.c"
+        "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/nanors/deps/obl/oblas_lite.c"
+        "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/nanors/rs.c"
         "${CMAKE_SOURCE_DIR}/src/upnp.cpp"
         "${CMAKE_SOURCE_DIR}/src/upnp.h"
         "${CMAKE_SOURCE_DIR}/src/cbs.cpp"
@@ -153,6 +155,10 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/entry_handler.h"
         "${CMAKE_SOURCE_DIR}/src/file_handler.cpp"
         "${CMAKE_SOURCE_DIR}/src/file_handler.h"
+        "${CMAKE_SOURCE_DIR}/src/file_transfer.cpp"
+        "${CMAKE_SOURCE_DIR}/src/file_transfer.h"
+        "${CMAKE_SOURCE_DIR}/src/printer_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/src/printer_bridge.h"
         "${CMAKE_SOURCE_DIR}/src/globals.cpp"
         "${CMAKE_SOURCE_DIR}/src/globals.h"
         "${CMAKE_SOURCE_DIR}/src/logging.cpp"
@@ -209,14 +215,15 @@ list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_PUBLISHER_NAME="${SUNSHINE_PUBLISHER_N
 list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_PUBLISHER_WEBSITE="${SUNSHINE_PUBLISHER_WEBSITE}")
 list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_PUBLISHER_ISSUE_URL="${SUNSHINE_PUBLISHER_ISSUE_URL}")
 
+include_directories(BEFORE "${CMAKE_SOURCE_DIR}")
+
 include_directories(
         BEFORE
         SYSTEM
         "${CMAKE_SOURCE_DIR}/third-party"
-        "${moonlight-common-c_SOURCE_DIR}/enet/include"
-        "${moonlight-common-c_SOURCE_DIR}/nanors"
-        "${moonlight-common-c_SOURCE_DIR}/nanors/deps/obl"
-        "${SUNSHINE_DEPENDENCY_INCLUDE_DIR}"
+        "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/enet/include"
+        "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/nanors"
+        "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/nanors/deps/obl"
         ${OPENSSL_INCLUDE_DIR}
         ${Opus_INCLUDE_DIR}
         ${FFMPEG_INCLUDE_DIRS}

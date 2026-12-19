@@ -476,6 +476,7 @@
     "virtual_sink_placeholder": "Steam Streaming Speakers",
     "vt_coder": "VideoToolbox 编码器",
     "vt_realtime": "VideoToolbox 实时编码",
+    "vt_low_latency": "VideoToolbox 低延迟码率控制",
     "vt_software": "VideoToolbox 软件编码",
     "vt_software_allowed": "允许",
     "vt_software_forced": "强制",

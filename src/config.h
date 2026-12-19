@@ -75,8 +75,6 @@ namespace config {
 
     int hevc_mode;  ///< HEVC support mode advertised to clients.
     int av1_mode;  ///< AV1 support mode advertised to clients.
-    int mpeg2_mode;  ///< MPEG-2 codec advertisement mode.
-    int h263p_mode;  ///< H.263+ codec advertisement mode.
 
     int min_threads;  ///< Minimum number of threads or slices for CPU encoding.
 
@@ -128,6 +126,7 @@ namespace config {
     struct {
       int vt_realtime;  ///< Whether VideoToolbox uses realtime encoding mode.
       int vt_coder;  ///< VideoToolbox entropy-coding mode.
+      int vt_low_latency;  ///< Request low-latency rate control first; 0 uses standard rate control with encoding speed prioritized.
     } vt;  ///< VideoToolbox encoder options.
 
     struct {
@@ -146,7 +145,6 @@ namespace config {
 
     std::string capture;  ///< Capture backend name selected by configuration.
     bool fp16_sdr_gamma_encoded;  ///< Treat FP16 captures of SDR displays as already sRGB gamma-encoded (Windows).
-    bool kms_vblank_capture;  ///< Pace KMS capture on the vblanks of the captured display (Linux).
     std::string encoder;  ///< Encoder backend name selected by configuration.
     std::string adapter_name;  ///< Display adapter name selected in configuration.
     std::string output_name;  ///< Display output name selected in configuration.
@@ -324,6 +322,7 @@ namespace config {
 
     bool high_resolution_scrolling;  ///< Enable high-resolution mouse-wheel events.
     bool native_pen_touch;  ///< Enable native pen and touch injection.
+    bool clipboard_sync;  ///< Enable bidirectional file clipboard transfer with paired clients.
   };
 
   namespace flag {
@@ -411,21 +410,7 @@ namespace config {
     // List of allowed origins for CSRF protection (e.g., "https://example.com,https://app.example.com")
     // Comma-separated list of additional origins. Default includes localhost variants and web UI port.
     std::vector<std::string> csrf_allowed_origins;  ///< Additional origins allowed by CSRF validation.
-
-    std::string web_ui_base_path;  ///< Normalized external path prefix of the Web UI, such as "/sunshine"; empty serves it from the root.
   };
-
-  /**
-   * @brief Validate and normalize the configured external path prefix of the Web UI.
-   *
-   * The value must be an absolute path whose segments contain only ASCII letters, digits, '-', '.', '_' and '~'.
-   * A single trailing slash is accepted. Empty segments, "." and "..", and a first segment that is one of the
-   * server-owned prefixes "api", "assets" or "images" are rejected.
-   *
-   * @param value Configured value.
-   * @return The path without a trailing slash, an empty string for "" or "/", or std::nullopt when the value is rejected.
-   */
-  std::optional<std::string> normalize_web_ui_base_path(std::string_view value);
 
   extern video_t video;
   extern audio_t audio;

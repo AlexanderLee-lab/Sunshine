@@ -8,13 +8,18 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <charconv>
 #include <chrono>
 #include <filesystem>
 #include <format>
-#include <fstream>
+#include <map>
 #include <mutex>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 // lib includes
 #include <boost/asio/ssl/context.hpp>
@@ -28,12 +33,14 @@
 #include "config.h"
 #include "display_device.h"
 #include "file_handler.h"
+#include "file_transfer.h"
 #include "globals.h"
 #include "httpcommon.h"
 #include "logging.h"
 #include "network.h"
 #include "nvhttp.h"
 #include "platform/common.h"
+#include "printer_bridge.h"
 #include "process.h"
 #include "rtsp.h"
 #include "string_hash.h"
@@ -84,9 +91,78 @@ namespace nvhttp {
     }
 
     std::function<int(SSL *)> verify;  ///< Callback that validates a client's TLS certificate after handshake.
+    std::function<void(const std::shared_ptr<Connection> &)> on_verified;  ///< Callback invoked after TLS client verification succeeds.
     std::function<void(std::shared_ptr<Response>, std::shared_ptr<Request>)> on_verify_failed;  ///< Handler used to return the pairing challenge when client verification fails.
 
+    /**
+     * @brief Record the verified certificate identity for an active TLS connection.
+     *
+     * @param connection Live HTTPS connection that completed verification.
+     * @param cert_pem Verified client certificate in PEM format.
+     * @param client_name Friendly paired name associated with the client certificate.
+     */
+    void record_verified_client(const std::shared_ptr<Connection> &connection, std::string cert_pem, std::string client_name) {
+      if (!connection) {
+        return;
+      }
+      SimpleWeb::error_code ec;
+      const auto endpoint = connection->socket->lowest_layer().remote_endpoint(ec);
+      if (ec || endpoint.port() == 0) {
+        return;
+      }
+      std::lock_guard lock {verified_clients_mutex};
+      for (auto it = verified_clients.begin(); it != verified_clients.end();) {
+        if (it->second.connection.expired()) {
+          it = verified_clients.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      verified_clients[endpoint] = verified_client_entry_t {
+        .connection = connection,
+        .cert_pem = std::move(cert_pem),
+        .client_name = std::move(client_name),
+      };
+    }
+
+    /**
+     * @brief Look up the verified client certificate and name for an incoming HTTPS request.
+     *
+     * @param request Incoming HTTPS request on a verified TLS connection.
+     * @return Pair of client certificate PEM and friendly name when found.
+     */
+    std::optional<std::pair<std::string, std::string>> lookup_verified_client(const std::shared_ptr<Request> &request) const {
+      if (!request) {
+        return std::nullopt;
+      }
+      const auto endpoint = request->remote_endpoint();
+      if (endpoint.port() == 0) {
+        return std::nullopt;
+      }
+      std::lock_guard lock {verified_clients_mutex};
+      const auto it = verified_clients.find(endpoint);
+      if (it == verified_clients.end()) {
+        return std::nullopt;
+      }
+      if (it->second.connection.expired()) {
+        verified_clients.erase(it);
+        return std::nullopt;
+      }
+      return std::pair {it->second.cert_pem, it->second.client_name};
+    }
+
   protected:
+    /**
+     * @brief Per-connection verified client identity bound to a live TLS socket.
+     */
+    struct verified_client_entry_t {
+      std::weak_ptr<Connection> connection;  ///< Weak reference used to detect closed sockets.
+      std::string cert_pem;  ///< Verified client certificate PEM string.
+      std::string client_name;  ///< Friendly client name associated with the certificate.
+    };
+
+    mutable std::mutex verified_clients_mutex;  ///< Protects verified_clients across concurrent requests.
+    mutable std::map<boost::asio::ip::tcp::endpoint, verified_client_entry_t> verified_clients;  ///< Active verified TLS connections keyed by peer endpoint.
     boost::asio::ssl::context context {boost::asio::ssl::context::tls_server};  ///< TLS server context configured with Sunshine's certificate and protocol policy.
 
     /**
@@ -115,6 +191,9 @@ namespace nvhttp {
         if (verify && !verify(session->connection->socket->native_handle())) {
           this->write(session, on_verify_failed);
         } else {
+          if (on_verified) {
+            on_verified(session->connection);
+          }
           this->read(session);
         }
       } else if (this->on_error) {
@@ -213,6 +292,7 @@ namespace nvhttp {
   // Set by TLS verify callback, read by launch/resume handler (single-threaded HTTPS server)
   std::string last_verified_client_cert;  ///< Last client certificate accepted by the TLS verify callback.  // NOSONAR(cpp:S5421): intentionally mutable global
   std::string last_verified_client_name;  ///< Friendly name of last client certificate accepted by the TLS verify callback. // NOSONAR(cpp:S5421): intentionally mutable global
+  std::atomic<const https_server_t *> active_https_server {nullptr};  ///< Active HTTPS server for connection-scoped peer certificate lookup.
 
   /**
    * @brief Case-insensitive map used for HTTP headers and query parameters.
@@ -234,6 +314,105 @@ namespace nvhttp {
    * @brief Shared HTTP request object received by redirect and discovery handlers.
    */
   using req_http_t = std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTP>::Request>;
+
+  void write_printer_json(resp_https_t response, SimpleWeb::StatusCode status, const nlohmann::json &value) {
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Content-Type", "application/json");
+    response->write(status, value.dump(), headers);
+    response->close_connection_after_response = true;
+  }
+
+  /**
+   * @brief Resolve the verified client certificate and name for the connection serving a request.
+   *
+   * @param request Incoming paired HTTPS request.
+   * @return Pair of certificate PEM and client name.
+   */
+  std::pair<std::string, std::string> verified_client_for_request(const req_https_t &request) {
+    if (const auto *server = active_https_server.load(std::memory_order_acquire)) {
+      if (auto verified = server->lookup_verified_client(request)) {
+        return std::move(*verified);
+      }
+    }
+    return {last_verified_client_cert, last_verified_client_name};
+  }
+
+  std::string printer_http_identity(const req_https_t &request) {
+    const auto [cert, _] = verified_client_for_request(request);
+    if (!cert.empty()) {
+      return "cert:" + cert;
+    }
+    return "https:" + net::addr_to_normalized_string(request->remote_endpoint().address());
+  }
+
+  nlohmann::json printer_http_result_json(std::string_view operation, const printer_bridge::operation_result_t &result) {
+    nlohmann::json response {
+      {"version", printer_bridge::PROTOCOL_VERSION},
+      {"type", "printer_response"},
+      {"transport", "ipp"},
+      {"op", operation},
+      {"ok", result.ok},
+      {"message", result.message},
+    };
+    if (result.status) {
+      response["status"] = printer_bridge::to_json(*result.status);
+    }
+    return response;
+  }
+
+  void printer_list_http(resp_https_t response, req_https_t request) {
+    write_printer_json(response, SimpleWeb::StatusCode::success_ok, printer_bridge::to_json(printer_bridge::host_service().list()));
+  }
+
+  void printer_begin_http(resp_https_t response, req_https_t request) {
+    try {
+      const auto value = nlohmann::json::parse(request->content.string());
+      const auto job = value.contains("job") ? printer_bridge::job_from_json(value.at("job")) : std::nullopt;
+      if (!job) {
+        write_printer_json(response, SimpleWeb::StatusCode::client_error_bad_request, {{"ok", false}, {"message", "Malformed print job"}});
+        return;
+      }
+      const auto result = printer_bridge::host_service().begin(printer_http_identity(request), *job);
+      write_printer_json(response, result.ok ? SimpleWeb::StatusCode::success_ok : SimpleWeb::StatusCode::client_error_bad_request, printer_http_result_json("begin", result));
+    } catch (const nlohmann::json::exception &) {
+      write_printer_json(response, SimpleWeb::StatusCode::client_error_bad_request, {{"ok", false}, {"message", "Malformed printer bridge request"}});
+    }
+  }
+
+  void printer_data_http(resp_https_t response, req_https_t request) {
+    const auto args = request->parse_query_string();
+    const auto job_id = request->path_match[1].str();
+    const auto offset_it = args.find("offset");
+    const auto offset_text = offset_it == args.end() ? std::string {} : offset_it->second;
+    std::uint64_t offset = 0;
+    try {
+      if (offset_text.empty()) {
+        throw std::invalid_argument {"missing offset"};
+      }
+      offset = std::stoull(offset_text);
+    } catch (const std::exception &) {
+      write_printer_json(response, SimpleWeb::StatusCode::client_error_bad_request, {{"ok", false}, {"message", "Missing or invalid offset"}});
+      return;
+    }
+    const auto last_it = args.find("last");
+    const auto last_text = last_it == args.end() ? std::string {"0"} : last_it->second;
+    if (last_text != "0" && last_text != "1") {
+      write_printer_json(response, SimpleWeb::StatusCode::client_error_bad_request, {{"ok", false}, {"message", "Invalid last flag"}});
+      return;
+    }
+    const auto result = printer_bridge::host_service().append(printer_http_identity(request), job_id, offset, request->content.string(), last_text == "1");
+    write_printer_json(response, result.ok ? SimpleWeb::StatusCode::success_ok : SimpleWeb::StatusCode::client_error_bad_request, printer_http_result_json("data", result));
+  }
+
+  void printer_cancel_http(resp_https_t response, req_https_t request) {
+    const auto result = printer_bridge::host_service().cancel(printer_http_identity(request), request->path_match[1].str());
+    write_printer_json(response, result.ok ? SimpleWeb::StatusCode::success_ok : SimpleWeb::StatusCode::client_error_bad_request, printer_http_result_json("cancel", result));
+  }
+
+  void printer_status_http(resp_https_t response, req_https_t request) {
+    const auto result = printer_bridge::host_service().status(printer_http_identity(request), request->path_match[1].str());
+    write_printer_json(response, result.ok ? SimpleWeb::StatusCode::success_ok : SimpleWeb::StatusCode::client_error_bad_request, printer_http_result_json("status", result));
+  }
 
   /**
    * @brief Certificate operations supported by the pairing API.
@@ -1206,9 +1385,8 @@ namespace nvhttp {
   }
 
   uint32_t get_codec_mode_flags() {
-    const auto &modes = video::probed_codec_modes();
-    uint32_t codec_mode_flags = modes.h264 ? SCM_H264 : 0;
-    if (modes.h264 && video::last_encoder_probe_supported_yuv444_for_codec[0]) {
+    uint32_t codec_mode_flags = SCM_H264;
+    if (video::last_encoder_probe_supported_yuv444_for_codec[0]) {
       codec_mode_flags |= SCM_H264_HIGH8_444;
     }
     if (video::active_hevc_mode >= 2) {
@@ -1235,12 +1413,6 @@ namespace nvhttp {
     }
     if ((video::active_av1_mode == 4 || video::active_av1_mode == 5) && video::last_encoder_probe_supported_dynamic_range_yuv444_for_codec[2]) {
       codec_mode_flags |= SCM_AV1_HIGH10_444;
-    }
-    if (modes.mpeg2 >= 2) {
-      codec_mode_flags |= SCM_MPEG2;
-    }
-    if (modes.h263p == 2) {
-      codec_mode_flags |= SCM_H263P;
     }
     return codec_mode_flags;
   }
@@ -1425,6 +1597,11 @@ namespace nvhttp {
 
     host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     auto launch_session = make_launch_session(host_audio, args);
+    {
+      auto [client_cert, client_name] = verified_client_for_request(request);
+      launch_session->client_cert = std::move(client_cert);
+      launch_session->client_name = std::move(client_name);
+    }
 
     if (rtsp_stream::session_count() == 0) {
       // The display should be restored in case something fails as there are no other sessions.
@@ -1540,6 +1717,11 @@ namespace nvhttp {
       host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     }
     const auto launch_session = make_launch_session(host_audio, args);
+    {
+      auto [client_cert, client_name] = verified_client_for_request(request);
+      launch_session->client_cert = std::move(client_cert);
+      launch_session->client_name = std::move(client_name);
+    }
 
     if (no_active_sessions) {
       // We want to prepare display only if there are no active sessions at
@@ -1618,49 +1800,216 @@ namespace nvhttp {
   }
 
   /**
+   * @brief Parse one decimal byte position from an HTTP Range header.
+   */
+  static bool parse_byte_position(std::string_view value, std::uint64_t &position) {
+    if (value.empty()) {
+      return false;
+    }
+    const auto end = value.data() + value.size();
+    const auto parsed = std::from_chars(value.data(), end, position);
+    return parsed.ec == std::errc {} && parsed.ptr == end;
+  }
+
+  /**
+   * @brief Serve a file offer entry over the paired HTTPS connection.
+   */
+  void file_transfer_download(resp_https_t response, req_https_t request) {
+    if (!config::input.clipboard_sync || request->path_match.size() < 2) {
+      response->write(SimpleWeb::StatusCode::client_error_forbidden);
+      return;
+    }
+
+    const auto id = request->path_match[1].str();
+    const bool single_route = request->path_match.size() < 3 || !request->path_match[2].matched;
+    auto registered = file_transfer::global_store().get(id);
+    if (!registered) {
+      response->write(SimpleWeb::StatusCode::client_error_not_found);
+      return;
+    }
+
+    std::size_t regular_index = 0;
+    std::uint64_t file_size = 0;
+    std::size_t requested_index = 0;
+    bool found = false;
+    if (!single_route) {
+      try {
+        requested_index = std::stoull(request->path_match[2].str());
+      } catch (...) {
+        response->write(SimpleWeb::StatusCode::client_error_bad_request);
+        return;
+      }
+    }
+    for (const auto &entry : registered->offer.files) {
+      if (entry.directory) {
+        continue;
+      }
+      if (single_route || regular_index == requested_index) {
+        file_size = entry.size;
+        found = true;
+        break;
+      }
+      ++regular_index;
+    }
+    if (!single_route && !found) {
+      response->write(SimpleWeb::StatusCode::client_error_not_found);
+      return;
+    }
+    if (single_route) {
+      std::size_t regular_count = 0;
+      for (const auto &entry : registered->offer.files) {
+        regular_count += entry.directory ? 0 : 1;
+      }
+      if (regular_count != 1) {
+        response->write(SimpleWeb::StatusCode::client_error_not_found);
+        return;
+      }
+      requested_index = 0;
+    }
+
+    const auto path = file_transfer::global_store().source_path(id, requested_index, file_size);
+    if (!path) {
+      response->write(static_cast<SimpleWeb::StatusCode>(410));
+      return;
+    }
+    std::ifstream input(*path, std::ios::binary);
+    if (!input) {
+      response->write(static_cast<SimpleWeb::StatusCode>(410));
+      return;
+    }
+
+    std::uint64_t offset = 0;
+    bool partial = false;
+    SimpleWeb::CaseInsensitiveMultimap headers {
+      {"Content-Type", "application/octet-stream"},
+      {"Cache-Control", "no-store"},
+      {"Accept-Ranges", "bytes"},
+    };
+    if (const auto range = request->header.find("Range"); range != request->header.end()) {
+      constexpr std::string_view prefix = "bytes=";
+      const std::string_view value = range->second;
+      if (!value.starts_with(prefix) || value.find(',') != std::string_view::npos) {
+        response->write(static_cast<SimpleWeb::StatusCode>(416));
+        return;
+      }
+      const auto bounds = value.substr(prefix.size());
+      const auto separator = bounds.find('-');
+      if (separator == std::string_view::npos || !parse_byte_position(bounds.substr(0, separator), offset) || offset >= file_size) {
+        response->write(static_cast<SimpleWeb::StatusCode>(416));
+        return;
+      }
+      const auto end = bounds.substr(separator + 1);
+      if (!end.empty()) {
+        std::uint64_t last = 0;
+        if (!parse_byte_position(end, last) || last < offset) {
+          response->write(static_cast<SimpleWeb::StatusCode>(416));
+          return;
+        }
+        last = std::min(last, file_size - 1);
+        const auto length = last - offset + 1;
+        if (length > file_transfer::MAX_CHUNK_SIZE) {
+          response->write(static_cast<SimpleWeb::StatusCode>(416));
+          return;
+        }
+        const auto bytes = file_transfer::global_store().read_range(id, requested_index, offset, length);
+        if (!bytes || bytes->size() != length) {
+          response->write(static_cast<SimpleWeb::StatusCode>(410));
+          return;
+        }
+        headers.emplace("Content-Range", std::format("bytes {}-{}/{}", offset, last, file_size));
+        response->write(static_cast<SimpleWeb::StatusCode>(206), std::string_view {reinterpret_cast<const char *>(bytes->data()), bytes->size()}, headers);
+        return;
+      }
+      partial = true;
+    }
+
+    input.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+    if (!input) {
+      response->write(static_cast<SimpleWeb::StatusCode>(410));
+      return;
+    }
+    headers.emplace("Content-Length", std::to_string(file_size - offset));
+    if (partial) {
+      headers.emplace("Content-Range", std::format("bytes {}-{}/{}", offset, file_size - 1, file_size));
+    }
+    response->write(partial ? static_cast<SimpleWeb::StatusCode>(206) : SimpleWeb::StatusCode::success_ok, headers);
+    const std::uint64_t remaining = file_size - offset;
+    if (remaining == 0) {
+      return;
+    }
+
+    struct download_stream_state_t {
+      std::ifstream input;
+      std::uint64_t remaining = 0;
+      std::vector<char> buffer;
+
+      download_stream_state_t(std::ifstream stream, std::uint64_t bytes_left):
+          input(std::move(stream)),
+          remaining(bytes_left),
+          buffer(static_cast<std::size_t>(std::min<std::uint64_t>(bytes_left, 1024 * 1024))) {
+      }
+    };
+
+    auto state = std::make_shared<download_stream_state_t>(std::move(input), remaining);
+    auto send_next = std::make_shared<std::function<void(const SimpleWeb::error_code &)>>();
+    *send_next = [response, state, send_next](const SimpleWeb::error_code &ec) mutable {
+      if (ec || state->remaining == 0) {
+        *send_next = nullptr;
+        return;
+      }
+      const auto to_read = static_cast<std::size_t>(std::min<std::uint64_t>(state->remaining, state->buffer.size()));
+      state->input.read(state->buffer.data(), static_cast<std::streamsize>(to_read));
+      const auto got = state->input.gcount();
+      if (got <= 0) {
+        response->close_connection_after_response = true;
+        *send_next = nullptr;
+        return;
+      }
+      state->remaining -= static_cast<std::uint64_t>(got);
+      response->write(state->buffer.data(), got);
+      response->send(*send_next);
+    };
+    (*send_next)(SimpleWeb::error_code {});
+  }
+
+  /**
+   * @brief Receive one client-side file chunk through the paired HTTPS server.
+   */
+  void file_transfer_chunk(resp_https_t response, req_https_t request) {
+    if (!config::input.clipboard_sync || request->path_match.size() < 2) {
+      response->write(SimpleWeb::StatusCode::client_error_forbidden);
+      return;
+    }
+    std::string error;
+    if (const auto header = request->header.find("X-File-Transfer-Error"); header != request->header.end()) {
+      error = header->second;
+    }
+    const auto body = request->content.string();
+    const auto [client_cert, _] = verified_client_for_request(request);
+    if (!file_transfer::complete_remote_chunk(request->path_match[1].str(), client_cert, body, error)) {
+      response->write(SimpleWeb::StatusCode::client_error_not_found);
+      return;
+    }
+    response->write(static_cast<SimpleWeb::StatusCode>(204));
+  }
+
+  /**
    * @brief Return an application asset requested by the client.
-   * @details Return 404 for a missing image and 500 if the selected image cannot be read.
    *
    * @param response HTTP response object to populate.
    * @param request HTTP request data from the client.
    */
   void appasset(resp_https_t response, req_https_t request) {
     print_req<SunshineHTTPS>(request);
-    // Simple-Web-Server adds Content-Length only before the close flag is set.
-    auto close_connection = util::fail_guard([&response]() {
-      response->close_connection_after_response = true;
-    });
 
     auto args = request->parse_query_string();
-    const auto app_image = proc::proc.get_app_image((int) util::from_view(get_arg(args, "appid")));
+    auto app_image = proc::proc.get_app_image((int) util::from_view(get_arg(args, "appid")));
 
-    std::error_code ec;
-    const auto status = fs::status(app_image, ec);
-    if (status.type() == fs::file_type::not_found) {
-      BOOST_LOG(warning) << "App image is missing: "sv << app_image;
-      response->write(SimpleWeb::StatusCode::client_error_not_found);
-      return;
-    }
-    if (ec || !fs::is_regular_file(status)) {
-      BOOST_LOG(warning) << "App image is not an accessible regular file: "sv << app_image;
-      response->write(SimpleWeb::StatusCode::server_error_internal_server_error);
-      return;
-    }
-
-    // Read the image before writing headers so Content-Length always matches the response body.
-    std::ifstream in(app_image, std::ios::binary | std::ios::ate);
-    const std::streamoff size = in.tellg();
-    std::string image;
-    if (size >= 0 && !std::cmp_greater(size, image.max_size())) {
-      image.resize(static_cast<std::size_t>(size));
-      if (in.seekg(0).read(image.data(), size)) {
-        response->write(SimpleWeb::StatusCode::success_ok, image, {{"Content-Type", "image/png"}});
-        return;
-      }
-    }
-
-    BOOST_LOG(warning) << "Could not read app image: "sv << app_image;
-    response->write(SimpleWeb::StatusCode::server_error_internal_server_error);
+    std::ifstream in(app_image, std::ios::binary);
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Content-Type", "image/png");
+    response->write(SimpleWeb::StatusCode::success_ok, in, headers);
+    response->close_connection_after_response = true;
   }
 
   void setup(const std::string &pkey, const std::string &cert) {
@@ -1749,6 +2098,10 @@ namespace nvhttp {
       return verified;
     };
 
+    https_server.on_verified = [&https_server](const auto &connection) {
+      https_server.record_verified_client(connection, last_verified_client_cert, last_verified_client_name);
+    };
+
     https_server.on_verify_failed = [](resp_https_t resp, req_https_t req) {
       pt::ptree tree;
       auto g = util::fail_guard([&tree, &resp]() {
@@ -1771,6 +2124,11 @@ namespace nvhttp {
     };
     https_server.resource["^/applist$"]["GET"] = applist;
     https_server.resource["^/appasset$"]["GET"] = appasset;
+    https_server.resource["^/printer-bridge/printers$"]["GET"] = printer_list_http;
+    https_server.resource["^/printer-bridge/jobs$"]["POST"] = printer_begin_http;
+    https_server.resource["^/printer-bridge/jobs/([^/]+)/data$"]["POST"] = printer_data_http;
+    https_server.resource["^/printer-bridge/jobs/([^/]+)$"]["GET"] = printer_status_http;
+    https_server.resource["^/printer-bridge/jobs/([^/]+)$"]["DELETE"] = printer_cancel_http;
     https_server.resource["^/launch$"]["GET"] = [&host_audio](auto resp, auto req) {
       launch(host_audio, resp, req);
     };
@@ -1778,6 +2136,9 @@ namespace nvhttp {
       resume(host_audio, resp, req);
     };
     https_server.resource["^/cancel$"]["GET"] = cancel;
+    https_server.resource["^/api/v1/file-transfer/([0-9a-f]{64})/([0-9]{1,6})$"]["GET"] = file_transfer_download;
+    https_server.resource["^/api/v1/file-transfer/([0-9a-f]{64})$"]["GET"] = file_transfer_download;
+    https_server.resource["^/api/v1/file-transfer/chunk/([0-9a-f]{32})$"]["POST"] = file_transfer_chunk;
 
     https_server.config.reuse_address = true;
     https_server.config.address = net::get_bind_address(address_family);
@@ -1809,6 +2170,11 @@ namespace nvhttp {
         return;
       }
     };
+    active_https_server.store(&https_server, std::memory_order_release);
+    auto clear_https_server = util::fail_guard([]() {
+      active_https_server.store(nullptr, std::memory_order_release);
+    });
+
     std::jthread ssl {accept_and_run, &https_server};
     std::jthread tcp {accept_and_run, &http_server};
 
@@ -1902,7 +2268,6 @@ namespace nvhttp {
       };
 
       auto server = std::make_unique<test_https_server_t>(certificate_file, private_key_file);
-      server->resource["^/appasset$"]["GET"] = appasset;
       handler_scope = server->handler_runner;
       return server;
     }

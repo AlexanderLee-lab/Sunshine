@@ -184,8 +184,7 @@ namespace input {
   };
 
   static std::unordered_map<key_press_id_t, key_press_state_t> key_press {};
-  // Indexed by the Moonlight button ID (BUTTON_LEFT = 1 through BUTTON_X2 = 5); slot 0 is unused.
-  static std::array<std::uint8_t, BUTTON_X2 + 1> mouse_press {};
+  static std::array<std::uint8_t, 5> mouse_press {};
 
   static platf::input_t platf_input;
 #ifdef SUNSHINE_TESTS
@@ -469,14 +468,8 @@ namespace input {
 
     switch (keyCode) {
       case 0x4E /* VKEY_N */:
-        {
-          // Toggle atomically so concurrent shortcut presses each take effect.
-          bool visible = display_cursor.load();
-          while (!display_cursor.compare_exchange_weak(visible, !visible)) {
-            // A failed comparison refreshes visible for the next attempt.
-          }
-          return 1;
-        }
+        display_cursor = !display_cursor;
+        return 1;
     }
 
     return 0;
@@ -1444,11 +1437,11 @@ namespace input {
       return;
     }
 
-    const auto arrival = platf::decode_gamepad_arrival(
+    platf::gamepad_arrival_t arrival {
       packet->type,
       util::endian::little(packet->capabilities),
-      util::endian::little(packet->supportedButtonFlags)
-    );
+      util::endian::little(packet->supportedButtonFlags),
+    };
     static_cast<void>(alloc_gamepad(input, packet->controllerNumber, arrival));
   }
 
@@ -1702,17 +1695,23 @@ namespace input {
 
     auto &gamepad = input->gamepads[packet->controllerNumber];
 
-    if (!(packet->activeGamepadMask & (1 << packet->controllerNumber))) {
-      // A new connection can clear an unused slot to remove a retained gamepad.
-      if (gamepad.id >= 0) {
-        ::input::free_gamepad(platf_input, gamepad.id);
-        gamepad.id = -1;
+    // If this is an event for a new gamepad, create the gamepad now. Ideally, the client would
+    // send a controller arrival instead of this but it's still supported for legacy clients.
+    if ((packet->activeGamepadMask & (1 << packet->controllerNumber)) && gamepad.id < 0) {
+      if (alloc_gamepad(input, packet->controllerNumber, {}) < 0) {
+        return;
       }
+    } else if (!(packet->activeGamepadMask & (1 << packet->controllerNumber)) && gamepad.id >= 0) {
+      // If this is the final event for a gamepad being removed, free the gamepad and return.
+      ::input::free_gamepad(platf_input, gamepad.id);
+      gamepad.id = -1;
       return;
     }
 
-    // A legacy client can send its first state before any controller arrival.
-    if (gamepad.id < 0 && alloc_gamepad(input, packet->controllerNumber, {}) < 0) {
+    // If this gamepad has not been initialized, ignore it.
+    // This could happen when platf::alloc_gamepad fails
+    if (gamepad.id < 0) {
+      BOOST_LOG(warning) << "ControllerNumber ["sv << packet->controllerNumber << "] not allocated"sv;
       return;
     }
 
@@ -2622,19 +2621,6 @@ namespace input {
 
     void release_held_keys() {
       reset_keyboard_keys();
-    }
-
-    void send_mouse_button_packet(std::shared_ptr<input_t> &input, std::uint8_t button, bool release) {
-      NV_MOUSE_BUTTON_PACKET packet {};
-      packet.header.size = util::endian::big<std::uint32_t>(sizeof(packet) - sizeof(packet.header.size));
-      packet.header.magic = util::endian::little<std::uint32_t>(release ? MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5 : MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5);
-      packet.button = button;
-
-      ::input::passthrough(input, &packet);
-    }
-
-    void release_held_mouse_buttons() {
-      reset_mouse_buttons();
     }
 
     bool is_valid_input_packet(std::span<const std::uint8_t> packet) {

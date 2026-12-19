@@ -5,7 +5,6 @@
 #pragma once
 
 // standard includes
-#include <string>
 #include <tuple>
 #include <utility>
 
@@ -99,19 +98,6 @@ namespace net {
   host_t host_create(af_e af, ENetAddress &addr, std::uint16_t port);
 
   /**
-   * @brief Fill an ENet address from a host string and port.
-   *
-   * Numeric IPv4 and IPv6 addresses are converted directly, so wildcard addresses such as `::` work even when the
-   * host has no non-loopback address of that family. Host names are resolved through ENet.
-   *
-   * @param addr ENet address to fill.
-   * @param host Numeric address or host name.
-   * @param port UDP port number.
-   * @return `true` if the address was filled, `false` if the host could not be resolved.
-   */
-  bool set_enet_address(ENetAddress &addr, const std::string &host, std::uint16_t port);
-
-  /**
    * @brief Convert a config address-family string to the matching enum.
    * @param view The config option value.
    * @return Address-family enum represented by the string.
@@ -142,7 +128,7 @@ namespace net {
 
   /**
    * @brief Get the configured bind address formatted as a URL host.
-   * @details IPv6 addresses are enclosed in brackets. An empty bind address is represented as `localhost`.
+   * @details IPv6 addresses are enclosed in brackets. Empty and wildcard bind addresses are represented as `localhost`.
    * @return URL host for links to services bound by Sunshine.
    */
   std::string get_bind_address_url_host();

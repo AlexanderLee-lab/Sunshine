@@ -9,10 +9,9 @@
 
   // standard includes
   #include <algorithm>
-  #include <cmath>
   #include <cstdint>
   #include <cstring>
-  #include <limits>
+  #include <future>
   #include <memory>
 
   // platform includes
@@ -21,6 +20,10 @@
   #import <VideoToolbox/VideoToolbox.h>
 
   // local includes
+  #import "tools/mac-remote-display/remote-display-state.h"
+
+  #include <src/display_device.h>
+  #include <src/platform/macos/av_img_t.h>
   #include <src/platform/macos/display_helpers.h>
 
 namespace {
@@ -28,7 +31,7 @@ namespace {
    * @brief Minimal display used to observe the geometry helpers.
    */
   struct test_display_t: platf::display_t {
-    platf::capture_e capture(const push_captured_image_cb_t &, const pull_free_image_cb_t &, const std::atomic<bool> *) override {
+    platf::capture_e capture(const push_captured_image_cb_t &, const pull_free_image_cb_t &, bool *) override {
       return platf::capture_e::ok;
     }
 
@@ -131,6 +134,132 @@ namespace {
     CVPixelBufferRelease(pixel_buffer);
   }
 }  // namespace
+
+TEST(HeadlessDisplay, MatchesManagedScreenWithoutPhysicalScreens) {
+  using platf::display_helpers::is_headless_remote_display;
+  // The first argument counts physical screens only; other tools' virtual screens do not count.
+  EXPECT_TRUE(is_headless_remote_display(0, 0xeeee, 0x5244, 0x20261007));
+  EXPECT_FALSE(is_headless_remote_display(1, 0xeeee, 0x5244, 0x20261007));
+  EXPECT_FALSE(is_headless_remote_display(0, 0x4352, 0x5244, 0x20261007));
+  EXPECT_FALSE(is_headless_remote_display(0, 0, 0x5244, 0x20261007));
+  EXPECT_FALSE(is_headless_remote_display(0, 0xeeee, 0, 0x20261007));
+  EXPECT_FALSE(is_headless_remote_display(0, 0xeeee, 0x5244, 0));
+}
+
+TEST(HeadlessDisplay, CountsVirtualScreensAsNotPhysical) {
+  CGDirectDisplayID ids[16] {};
+  uint32_t count {};
+  ASSERT_EQ(CGGetOnlineDisplayList(16, ids, &count), kCGErrorSuccess);
+  std::uint32_t physical {};
+  for (uint32_t i = 0; i < count; ++i) {
+    if (isRemoteDisplay(ids[i])) {
+      EXPECT_TRUE(isVirtualDisplay(ids[i]));
+    }
+    physical += isVirtualDisplay(ids[i]) ? 0 : 1;
+  }
+  EXPECT_EQ(platf::display_helpers::physical_display_count(), physical);
+  if (const auto id = platf::display_helpers::headless_display_id()) {
+    EXPECT_TRUE(isRemoteDisplay(id));
+    EXPECT_EQ(physical, 0u);
+  }
+}
+
+TEST(HeadlessDisplay, AppliesOnlySupportedLandscapeRequests) {
+  using platf::display_helpers::headless_request_supported;
+  EXPECT_TRUE(headless_request_supported(1920, 1200));
+  EXPECT_TRUE(headless_request_supported(2048, 2048));
+  EXPECT_FALSE(headless_request_supported(1668, 2420));
+  EXPECT_FALSE(headless_request_supported(0, 0));
+  EXPECT_FALSE(headless_request_supported(7681, 1080));
+}
+
+TEST(HeadlessDisplay, StreamGuardRestoresOnlyConfirmedChangesAFewTimes) {
+  using display_device::headless_guard_should_correct;
+  using namespace std::chrono_literals;
+  // A single mismatched check may be a screen still settling.
+  EXPECT_FALSE(headless_guard_should_correct(1, 0, 60s));
+  EXPECT_TRUE(headless_guard_should_correct(2, 0, 60s));
+  // A fresh request gets time to land before another one.
+  EXPECT_FALSE(headless_guard_should_correct(2, 0, 9s));
+  EXPECT_TRUE(headless_guard_should_correct(2, 2, 10s));
+  // Another program that keeps changing the screen wins after three restores.
+  EXPECT_FALSE(headless_guard_should_correct(5, 3, 60s));
+}
+
+TEST(HeadlessDisplay, CheckReportsMismatchWithoutSwitching) {
+  if (!std::getenv("SUNSHINE_TEST_HEADLESS_DISPLAY")) {
+    GTEST_SKIP() << "Requires a dedicated managed virtual display";
+  }
+  const auto id = platf::display_helpers::headless_display_id();
+  ASSERT_NE(id, kCGNullDirectDisplay);
+  const auto initial = CGDisplayCopyDisplayMode(id);
+  ASSERT_NE(initial, nullptr);
+  const int width = CGDisplayModeGetPixelWidth(initial);
+  const int height = CGDisplayModeGetPixelHeight(initial);
+  const int rate = static_cast<int>(CGDisplayModeGetRefreshRate(initial) + 0.5);
+  CFRelease(initial);
+  EXPECT_TRUE(platf::display_helpers::headless_display_matches(id, width, height, rate));
+  EXPECT_FALSE(platf::display_helpers::headless_display_matches(id, width == 1280 ? 1600 : 1280, 720, rate));
+}
+
+TEST(HeadlessDisplay, SwitchesRealDesktopBetweenClientViewports) {
+  using display_device::configure_headless_display;
+  if (!std::getenv("SUNSHINE_TEST_HEADLESS_DISPLAY")) {
+    GTEST_SKIP() << "Requires a dedicated managed virtual display";
+  }
+  const auto id = CGMainDisplayID();
+  const auto initial = CGDisplayCopyDisplayMode(id);
+  ASSERT_NE(initial, nullptr);
+  const int width = CGDisplayModeGetPixelWidth(initial);
+  const int height = CGDisplayModeGetPixelHeight(initial);
+  const double rate = CGDisplayModeGetRefreshRate(initial);
+  CFRelease(initial);
+  // Production negotiates on a network thread while AppKit dispatches display
+  // reconfiguration on the main run loop.
+  auto session = std::async(std::launch::async, [&] {
+    ASSERT_TRUE(configure_headless_display(0, 0));
+    auto restore = util::fail_guard([&] {
+      configure_headless_display(width, height);
+    });
+    auto verify = [&](int w, int h) {
+      auto mode = CGDisplayCopyDisplayMode(id);
+      ASSERT_NE(mode, nullptr);
+      EXPECT_EQ(CGDisplayModeGetPixelWidth(mode), w);
+      EXPECT_EQ(CGDisplayModeGetPixelHeight(mode), h);
+      EXPECT_EQ(CGDisplayModeGetWidth(mode), w);
+      EXPECT_EQ(CGDisplayModeGetHeight(mode), h);
+      EXPECT_DOUBLE_EQ(CGDisplayModeGetRefreshRate(mode), rate);
+      CFRelease(mode);
+    };
+    EXPECT_TRUE(configure_headless_display(1920, 1200));
+    verify(1920, 1200);
+    EXPECT_TRUE(configure_headless_display(1640, 2360));
+    verify(1920, 1200);
+    for (auto [w, h] : {std::pair {2560, 1600}, {1582, 934}, {1582, 934}, {width, height}}) {
+      EXPECT_TRUE(configure_headless_display(w, h));
+      verify(w, h);
+    }
+    // The client frame rate picks the refresh: above 60 fps uses 120 Hz, otherwise 60 Hz.
+    auto verify_rate = [&](double expected) {
+      auto mode = CGDisplayCopyDisplayMode(id);
+      ASSERT_NE(mode, nullptr);
+      EXPECT_DOUBLE_EQ(CGDisplayModeGetRefreshRate(mode), expected);
+      CFRelease(mode);
+    };
+    EXPECT_TRUE(configure_headless_display(width, height, 120));
+    verify_rate(120);
+    EXPECT_TRUE(configure_headless_display(width, height, 30));
+    verify_rate(60);
+    EXPECT_TRUE(configure_headless_display(width, height, static_cast<int>(rate)));
+    verify(width, height);
+    EXPECT_TRUE(configure_headless_display(9000, 0));
+    verify(width, height);
+  });
+  while (session.wait_for(std::chrono::milliseconds(10)) != std::future_status::ready) {
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+  }
+  session.get();
+}
 
 TEST(DisplayHelpers, FillBlack8BitVideoRangeUsesLegalBlackAndNeutralChroma) {
   CVPixelBufferRef pixel_buffer = make_pixel_buffer(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
@@ -246,57 +375,43 @@ TEST(DisplayHelpers, InitDisplayGeometryMatchesCoreGraphics) {
   EXPECT_EQ(display.env_logical_height, static_cast<int>(desktop.size.height));
 }
 
-TEST(DisplayHelpers, HdrDetectionFromEdrHeadroom) {
-  EXPECT_FALSE(platf::display_helpers::is_display_hdr_from_edr(1.0));
-  EXPECT_FALSE(platf::display_helpers::is_display_hdr_from_edr(0.5));
-  EXPECT_FALSE(platf::display_helpers::is_display_hdr_from_edr(std::numeric_limits<double>::quiet_NaN()));
-  EXPECT_FALSE(platf::display_helpers::is_display_hdr_from_edr(std::numeric_limits<double>::infinity()));
-  EXPECT_TRUE(platf::display_helpers::is_display_hdr_from_edr(1.5));
-  EXPECT_TRUE(platf::display_helpers::is_display_hdr_from_edr(16.0));
+TEST(HeadlessDisplay, MapsClientRefreshRatesToSupportedVirtualDisplayModes) {
+  EXPECT_EQ(remoteDisplayTargetHz(0), 0u);
+  EXPECT_EQ(remoteDisplayTargetHz(30), 60u);
+  EXPECT_EQ(remoteDisplayTargetHz(60), 60u);
+  EXPECT_EQ(remoteDisplayTargetHz(90), 90u);
+  EXPECT_EQ(remoteDisplayTargetHz(120), 120u);
+  EXPECT_EQ(remoteDisplayTargetHz(144), 144u);
+  EXPECT_EQ(remoteDisplayTargetHz(165), 144u);
+  EXPECT_TRUE(isSupportedRemoteDisplayHz(30));
+  EXPECT_TRUE(isSupportedRemoteDisplayHz(90));
+  EXPECT_TRUE(isSupportedRemoteDisplayHz(144));
+  EXPECT_FALSE(isSupportedRemoteDisplayHz(75));
 }
 
-TEST(DisplayHelpers, PopulateHdrMetadataRejectsSdrAndZeroesOutput) {
-  SS_HDR_METADATA metadata;
-  std::memset(&metadata, 0xff, sizeof(metadata));
+TEST(DisplayHelpers, AvPixelBufSupportsUnlockedHardwarePassthrough) {
+  CVPixelBufferRef pixel_buffer = make_pixel_buffer(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+  ASSERT_NE(pixel_buffer, nullptr);
+  CMVideoFormatDescriptionRef format_desc = nullptr;
+  ASSERT_EQ(CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pixel_buffer, &format_desc), noErr);
+  CMSampleTimingInfo timing = {kCMTimeInvalid, kCMTimeInvalid, kCMTimeInvalid};
+  CMSampleBufferRef sample_buffer = nullptr;
+  ASSERT_EQ(CMSampleBufferCreateForImageBuffer(kCFAllocatorDefault, pixel_buffer, YES, nullptr, nullptr, format_desc, &timing, &sample_buffer), noErr);
+  CFRelease(format_desc);
 
-  EXPECT_FALSE(platf::display_helpers::populate_hdr_metadata(1.0, 1.0, metadata));
-  EXPECT_EQ(metadata.maxDisplayLuminance, 0);
-  EXPECT_EQ(metadata.minDisplayLuminance, 0);
-  EXPECT_EQ(metadata.displayPrimaries[0].x, 0);
-  EXPECT_EQ(metadata.whitePoint.x, 0);
-}
+  {
+    platf::av_pixel_buf_t unlocked(sample_buffer, false);
+    EXPECT_FALSE(unlocked.locked);
+    EXPECT_EQ(unlocked.buf, pixel_buffer);
+    EXPECT_EQ(unlocked.data(), nullptr);
+  }
+  {
+    platf::av_pixel_buf_t locked(sample_buffer, true);
+    EXPECT_TRUE(locked.locked);
+    EXPECT_EQ(locked.buf, pixel_buffer);
+  }
 
-TEST(DisplayHelpers, PopulateHdrMetadataUsesRec2020PqDefaultsAndClampsReferenceLuminance) {
-  SS_HDR_METADATA metadata {};
-  ASSERT_TRUE(platf::display_helpers::populate_hdr_metadata(2.0, 1.0, metadata));
-
-  EXPECT_EQ(metadata.displayPrimaries[0].x, 35400);
-  EXPECT_EQ(metadata.displayPrimaries[0].y, 14600);
-  EXPECT_EQ(metadata.displayPrimaries[1].x, 8500);
-  EXPECT_EQ(metadata.displayPrimaries[1].y, 39850);
-  EXPECT_EQ(metadata.displayPrimaries[2].x, 6550);
-  EXPECT_EQ(metadata.displayPrimaries[2].y, 2300);
-  EXPECT_EQ(metadata.whitePoint.x, 15635);
-  EXPECT_EQ(metadata.whitePoint.y, 16450);
-  EXPECT_EQ(metadata.maxDisplayLuminance, 1000);
-  EXPECT_EQ(metadata.minDisplayLuminance, 50);
-  EXPECT_EQ(metadata.maxFullFrameLuminance, 0);
-
-  SS_HDR_METADATA xdr_metadata {};
-  ASSERT_TRUE(platf::display_helpers::populate_hdr_metadata(16.0, 16.0, xdr_metadata));
-  EXPECT_EQ(xdr_metadata.maxDisplayLuminance, 1600);
-  EXPECT_EQ(xdr_metadata.minDisplayLuminance, 50);
-  EXPECT_EQ(xdr_metadata.maxFullFrameLuminance, 0);
-
-  SS_HDR_METADATA clamped_metadata {};
-  ASSERT_TRUE(platf::display_helpers::populate_hdr_metadata(200.0, 200.0, clamped_metadata));
-  EXPECT_EQ(clamped_metadata.maxDisplayLuminance, 10000);
-}
-
-TEST(DisplayHelpers, ShouldCaptureHdrRequiresClientHdrAndNoFallback) {
-  EXPECT_FALSE(platf::display_helpers::should_capture_hdr(false, 0));
-  EXPECT_FALSE(platf::display_helpers::should_capture_hdr(true, 0));
-  EXPECT_FALSE(platf::display_helpers::should_capture_hdr(true, 1));
-  EXPECT_TRUE(platf::display_helpers::should_capture_hdr(false, 1));
+  CFRelease(sample_buffer);
+  CVPixelBufferRelease(pixel_buffer);
 }
 #endif

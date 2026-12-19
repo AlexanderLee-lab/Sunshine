@@ -9,32 +9,20 @@
    * @def TRAY_ICON
    * @brief Path to the default system tray icon.
    */
-  #ifdef __APPLE__
-    #define TRAY_ICON WEB_DIR "images/macos-tray-sunshine.svg"
-  #else
-    #define TRAY_ICON WEB_DIR "images/logo-sunshine.svg"
-  #endif
+  #define TRAY_ICON WEB_DIR "images/logo-sunshine.svg"
   /**
    * @def TRAY_ICON_PLAYING
    * @brief Path to the system tray icon used while streaming.
    */
-  #ifdef __APPLE__
-    #define TRAY_ICON_PLAYING WEB_DIR "images/macos-tray-playing.svg"
-  #else
-    #define TRAY_ICON_PLAYING WEB_DIR "images/sunshine-playing.svg"
-  #endif
+  #define TRAY_ICON_PLAYING WEB_DIR "images/sunshine-playing.svg"
   /**
    * @def TRAY_ICON_PAUSING
    * @brief Path to the system tray icon used while streaming is paused.
    */
-  #ifdef __APPLE__
-    #define TRAY_ICON_PAUSING WEB_DIR "images/macos-tray-pausing.svg"
-  #else
-    #define TRAY_ICON_PAUSING WEB_DIR "images/sunshine-pausing.svg"
-  #endif
+  #define TRAY_ICON_PAUSING WEB_DIR "images/sunshine-pausing.svg"
   /**
    * @def TRAY_ICON_LOCKED
-   * @brief Path to the notification icon used for pairing requests.
+   * @brief Path to the system tray icon used for pairing requests.
    */
   #define TRAY_ICON_LOCKED WEB_DIR "images/sunshine-locked.svg"
   /**
@@ -62,6 +50,7 @@
   #include <chrono>
   #include <csignal>
   #include <cstddef>
+  #include <cstdlib>
   #include <filesystem>
   #include <format>
   #include <functional>
@@ -181,6 +170,19 @@ namespace system_tray {
 
   void tray_open_ui_cb([[maybe_unused]] struct tray_menu *item) {
     BOOST_LOG(info) << "Opening UI from system tray"sv;
+#ifdef __APPLE__
+    // On this Mac the tray entry is the stable entry point for the control shell.
+    // Keep the stock Web UI as a fallback when the shell has not been installed.
+    if (const char *home = std::getenv("HOME"); home != nullptr) {
+      const auto shell = std::filesystem::path {home} / "Library/Application Support/RemoteDisplay/SunshineShell.app";
+      std::error_code error;
+      if (std::filesystem::exists(shell, error) && !error) {
+        BOOST_LOG(info) << "Opening Mac control shell"sv;
+        platf::open_url("file://" + shell.string());
+        return;
+      }
+    }
+#endif
     launch_ui();
   }
 
@@ -565,7 +567,7 @@ namespace system_tray {
     const bool version_compatible,
     const std::string_view supported_versions
   ) {
-    if (!config::input.controller || config::input.gamepad_driver == config::GAMEPAD_DRIVER_NONE || !installed || version_compatible) {
+    if (config::input.gamepad_driver == config::GAMEPAD_DRIVER_NONE || !installed || version_compatible) {
       return;
     }
     #ifdef _WIN32
@@ -688,25 +690,6 @@ namespace system_tray {
   }
 
   /**
-   * @brief Get the colored artwork for a tray state notification.
-   * @param icon_index Index of the state in the tray icon paths.
-   * @return Path to the notification artwork.
-   */
-  static const char *notification_icon_path(const std::size_t icon_index) {
-  #ifdef __APPLE__
-    constexpr std::array notification_icons {
-      WEB_DIR "images/logo-sunshine.svg",
-      TRAY_ICON_LOCKED,
-      WEB_DIR "images/sunshine-playing.svg",
-      WEB_DIR "images/sunshine-pausing.svg",
-    };
-    return GetResourcePath(notification_icons[icon_index]);
-  #else
-    return tray.allIconPaths[icon_index];
-  #endif
-  }
-
-  /**
    * @brief Resolve tray icons against the current executable or application bundle.
    */
   void resolve_tray_icon_paths() {
@@ -824,12 +807,7 @@ namespace system_tray {
       if (stop_token.stop_requested()) {
         return 1;
       }
-  #ifdef __APPLE__
-      const int result = tray_init_with_options(&tray, TRAY_OPTION_TEMPLATE_ICON);
-  #else
-      const int result = tray_init(&tray);
-  #endif
-      if (result < 0) {
+      if (tray_init(&tray) < 0) {
         BOOST_LOG(warning) << "Failed to create system tray"sv;
         return 1;
       }
@@ -898,12 +876,10 @@ namespace system_tray {
     tray.icon = tray.allIconPaths[2];
     tray.notification_title = "Stream Started";
 
-    // The tray keeps a pointer to the text, so it lives in static storage; set it on every call.
-    static std::string msg;
-    msg = std::format("Streaming started for {}", app_name);
+    static std::string msg = std::format("Streaming started for {}", app_name);
     tray.notification_text = msg.c_str();
     tray.tooltip = msg.c_str();
-    tray.notification_icon = notification_icon_path(2);
+    tray.notification_icon = tray.allIconPaths[2];
     tray_update(&tray);
   }
 
@@ -920,14 +896,12 @@ namespace system_tray {
     tray.icon = tray.allIconPaths[3];
     tray_update(&tray);
 
-    // The tray keeps a pointer to the text, so it lives in static storage; set it on every call.
-    static std::string msg;
-    msg = std::format("Streaming paused for {}", app_name);
+    static std::string msg = std::format("Streaming paused for {}", app_name);
     tray.icon = tray.allIconPaths[3];
     tray.notification_title = "Stream Paused";
     tray.notification_text = msg.c_str();
     tray.tooltip = msg.c_str();
-    tray.notification_icon = notification_icon_path(3);
+    tray.notification_icon = tray.allIconPaths[3];
     tray_update(&tray);
   }
 
@@ -944,11 +918,9 @@ namespace system_tray {
     tray.icon = tray.allIconPaths[0];
     tray_update(&tray);
 
-    // The tray keeps a pointer to the text, so it lives in static storage; set it on every call.
-    static std::string msg;
-    msg = std::format("Application {} successfully stopped", app_name);
+    static std::string msg = std::format("Application {} successfully stopped", app_name);
     tray.icon = tray.allIconPaths[0];
-    tray.notification_icon = notification_icon_path(0);
+    tray.notification_icon = tray.allIconPaths[0];
     tray.notification_title = "Application Stopped";
     tray.notification_text = msg.c_str();
     tray.tooltip = PROJECT_NAME;
@@ -970,7 +942,7 @@ namespace system_tray {
     tray.icon = tray.allIconPaths[0];
     tray.notification_title = "Incoming Pairing Request";
     tray.notification_text = "Click here to complete the pairing process";
-    tray.notification_icon = notification_icon_path(1);
+    tray.notification_icon = tray.allIconPaths[1];
     tray.tooltip = PROJECT_NAME;
     tray.notification_cb = []() {
       launch_ui("/pin");

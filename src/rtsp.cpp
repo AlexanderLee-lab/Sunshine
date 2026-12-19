@@ -28,11 +28,14 @@ extern "C" {
 #include "input.h"
 #include "logging.h"
 #include "network.h"
-#include "nvhttp.h"
 #include "rtsp.h"
 #include "stream.h"
 #include "sync.h"
 #include "video.h"
+
+#ifdef __APPLE__
+  #include "display_device.h"
+#endif
 
 namespace asio = boost::asio;
 
@@ -42,23 +45,6 @@ using asio::ip::udp;
 using namespace std::literals;
 
 namespace rtsp_stream {
-  std::string describe_video_codecs(uint32_t codec_modes) {
-    std::string result;
-    if (codec_modes & SCM_MASK_HEVC) {
-      result += "sprop-parameter-sets=AAAAAU\r\n";
-    }
-    if (codec_modes & SCM_MASK_AV1) {
-      result += "a=rtpmap:98 AV1/90000\r\n";
-    }
-    if (codec_modes & SCM_MPEG2) {
-      result += "a=rtpmap:98 MPV/90000\r\n";
-    }
-    if (codec_modes & SCM_H263P) {
-      result += "a=rtpmap:98 H263-1998/90000\r\n";
-    }
-    return result;
-  }
-
   /**
    * @brief Release msg resources.
    *
@@ -453,21 +439,39 @@ namespace rtsp_stream {
      */
     int bind(net::af_e af, std::uint16_t port, boost::system::error_code &ec) {
       af = net::get_effective_address_family(af);
-      acceptor.open(af == net::IPV4 ? tcp::v4() : tcp::v6(), ec);
+      const auto bind_addr = boost::asio::ip::make_address(net::get_bind_address(af), ec);
+      if (ec) {
+        return -1;
+      }
+      return bind(tcp::endpoint {bind_addr, port}, ec);
+    }
+
+    /**
+     * @brief Start accepting on the given endpoint and remember it for recovery.
+     */
+    int bind(const tcp::endpoint &endpoint, boost::system::error_code &ec) {
+      listen_endpoint = endpoint;
+      return open_listener(ec);
+    }
+
+    /**
+     * @brief Reopen the configured RTSP listener and queue the next accept.
+     */
+    int open_listener(boost::system::error_code &ec) {
+      acceptor.open(listen_endpoint.protocol(), ec);
       if (ec) {
         return -1;
       }
 
-      acceptor.set_option(boost::asio::socket_base::reuse_address {true});
-
-      auto bind_addr_str = net::get_bind_address(af);
-      const auto bind_addr = boost::asio::ip::make_address(bind_addr_str, ec);
+      auto close_on_error = util::fail_guard([this]() {
+        boost::system::error_code close_error;
+        acceptor.close(close_error);
+      });
+      acceptor.set_option(boost::asio::socket_base::reuse_address {true}, ec);
       if (ec) {
-        BOOST_LOG(error) << "Invalid bind address: "sv << bind_addr_str << " - " << ec.message();
         return -1;
       }
-
-      acceptor.bind(tcp::endpoint(bind_addr, port), ec);
+      acceptor.bind(listen_endpoint, ec);
       if (ec) {
         return -1;
       }
@@ -476,7 +480,22 @@ namespace rtsp_stream {
       if (ec) {
         return -1;
       }
+      if (listen_endpoint.port() == 0) {
+        listen_endpoint = acceptor.local_endpoint(ec);
+        if (ec) {
+          return -1;
+        }
+      }
 
+      queue_accept();
+      close_on_error.disable();
+      return 0;
+    }
+
+    /**
+     * @brief Arm the listener for the next RTSP connection.
+     */
+    void queue_accept() {
       next_socket = std::make_shared<socket_t>(io_context, [this](tcp::socket &sock, launch_session_t &session, msg_t &&msg) {
         handle_msg(sock, session, std::move(msg));
       });
@@ -484,8 +503,6 @@ namespace rtsp_stream {
       acceptor.async_accept(next_socket->sock, [this](const auto &ec) {
         handle_accept(ec);
       });
-
-      return 0;
     }
 
     /**
@@ -513,10 +530,13 @@ namespace rtsp_stream {
      */
     void handle_accept(const boost::system::error_code &ec) {
       if (ec) {
+        if (ec == boost::asio::error::operation_aborted) {
+          return;
+        }
         BOOST_LOG(error) << "Couldn't accept incoming connections: "sv << ec.message();
-
-        // Stop server
-        clear();
+        boost::system::error_code close_error;
+        acceptor.close(close_error);
+        retry_listener(1s);
         return;
       }
 
@@ -536,14 +556,34 @@ namespace rtsp_stream {
         socket->sock.close(close_error);
       }
 
-      // Queue another asynchronous accept for the next incoming connection
-      next_socket = std::make_shared<socket_t>(io_context, [this](tcp::socket &sock, launch_session_t &session, msg_t &&msg) {
-        handle_msg(sock, session, std::move(msg));
-      });
-      acceptor.async_accept(next_socket->sock, [this](const auto &ec) {
-        handle_accept(ec);
+      queue_accept();
+    }
+
+    /**
+     * @brief Retry an unavailable RTSP listener without tearing down active streams.
+     */
+    void retry_listener(std::chrono::seconds delay) {
+      accept_retry_timer.expires_after(delay);
+      accept_retry_timer.async_wait([this](const boost::system::error_code &ec) {
+        if (ec) {
+          return;
+        }
+        boost::system::error_code open_error;
+        if (open_listener(open_error) != 0) {
+          BOOST_LOG(warning) << "Couldn't restore the RTSP listener: "sv << open_error.message();
+          retry_listener(5s);
+          return;
+        }
+        BOOST_LOG(info) << "Restored the RTSP listener on port "sv << listen_endpoint.port();
       });
     }
+
+#ifdef SUNSHINE_TESTS
+    /** @brief Return the loopback endpoint assigned during a listener test. */
+    const tcp::endpoint &test_endpoint() const {
+      return listen_endpoint;
+    }
+#endif
 
     /**
      * @brief Register or visit handlers stored in the map.
@@ -654,42 +694,35 @@ namespace rtsp_stream {
     }
 
     /**
-     * @brief Removes the provided session from the set of sessions.
-     * @param session The session to remove.
+     * @brief Start a session before making it visible to concurrent cleanup.
+     * @param session The session to start.
+     * @param address Client address expected by the media workers.
+     * @return Zero when the session has started.
      */
-    void remove(const std::shared_ptr<stream::session_t> &session) {
+    int start_session(const std::shared_ptr<stream::session_t> &session, const std::string &address) {
       auto lg = _session_slots.lock();
-      _session_slots->erase(session);
-    }
-
-    /**
-     * @brief Inserts the provided session into the set of sessions.
-     * @param session The session to insert.
-     */
-    void insert(const std::shared_ptr<stream::session_t> &session) {
-      auto lg = _session_slots.lock();
+      if (const auto result = stream::session::start(*session, address); result != 0) {
+        return result;
+      }
       _session_slots->emplace(session);
       BOOST_LOG(info) << "New streaming session started [active sessions: "sv << _session_slots->size() << ']';
+      return 0;
     }
 
     /**
      * @brief Runs an iteration of the RTSP server loop
      */
     void iterate() {
-      // If we have a session, we will return to the server loop every
-      // 500ms to allow session cleanup to happen.
-      if (session_count() > 0) {
-        io_context.run_one_for(500ms);
-      } else {
-        io_context.run_one();
-      }
+      io_context.run_one_for(500ms);
     }
 
     /**
      * @brief Stop the RTSP server.
      */
     void stop() {
-      acceptor.close();
+      boost::system::error_code close_error;
+      acceptor.close(close_error);
+      accept_retry_timer.cancel();
       io_context.stop();
       clear();
     }
@@ -701,12 +734,47 @@ namespace rtsp_stream {
 
     boost::asio::io_context io_context;
     tcp::acceptor acceptor {io_context};
+    tcp::endpoint listen_endpoint;  ///< Endpoint reused when the acceptor fails.
+    boost::asio::steady_timer accept_retry_timer {io_context};
     boost::asio::steady_timer raised_timer {io_context};
 
     std::shared_ptr<socket_t> next_socket;
   };
 
   rtsp_server_t server {};  ///< Singleton RTSP server used by GameStream launch sessions.
+
+#ifdef SUNSHINE_TESTS
+  namespace test_support {
+    /** @brief Verify that a local listener can accept again after a reported accept failure. */
+    bool listener_recovers_from_accept_failure() {
+      rtsp_server_t test_server;
+      boost::system::error_code ec;
+      if (test_server.bind(tcp::endpoint {boost::asio::ip::address_v4::loopback(), 0}, ec)) {
+        return false;
+      }
+      const auto endpoint = test_server.test_endpoint();
+      test_server.handle_accept(boost::asio::error::invalid_argument);
+      for (int tick = 0; tick < 5; ++tick) {
+        test_server.iterate();
+      }
+      boost::asio::io_context client_context;
+      tcp::socket client {client_context};
+      client.connect(endpoint, ec);
+      if (ec) {
+        return false;
+      }
+      test_server.iterate();
+      client.non_blocking(true, ec);
+      if (ec) {
+        return false;
+      }
+      std::array<char, 1> buffer;
+      client.read_some(boost::asio::buffer(buffer), ec);
+      test_server.stop();
+      return ec == boost::asio::error::eof;
+    }
+  }  // namespace test_support
+#endif
 
   /**
    * @brief Queue a launch session until the RTSP client connects.
@@ -894,7 +962,7 @@ namespace rtsp_stream {
     std::stringstream ss;
 
     // Tell the client about our supported features
-    ss << "a=x-ss-general.featureFlags:" << (platf::get_capabilities() | platf::platform_caps::controller_model) << std::endl;
+    ss << "a=x-ss-general.featureFlags:" << (uint32_t) platf::get_capabilities() << std::endl;
 
     // Always request new control stream encryption if the client supports it
     uint32_t encryption_flags_supported = SS_ENC_CONTROL_V2 | SS_ENC_AUDIO;
@@ -920,7 +988,13 @@ namespace rtsp_stream {
       ss << "a=x-nv-video[0].refPicInvalidation:1"sv << std::endl;
     }
 
-    ss << describe_video_codecs(nvhttp::get_codec_mode_flags());
+    if (video::active_hevc_mode != 1) {
+      ss << "sprop-parameter-sets=AAAAAU"sv << std::endl;
+    }
+
+    if (video::active_av1_mode != 1) {
+      ss << "a=rtpmap:98 AV1/90000"sv << std::endl;
+    }
 
     if (!session.surround_params.empty()) {
       // If we have our own surround parameters, advertise them twice first
@@ -1242,36 +1316,16 @@ namespace rtsp_stream {
       config.monitor.bitrate = (int) configuredBitrateKbps;
     }
 
-    if (config.monitor.videoFormat == video::format_hevc && video::active_hevc_mode == 1) {
+    if (config.monitor.videoFormat == 1 && video::active_hevc_mode == 1) {
       BOOST_LOG(warning) << "HEVC is disabled, yet the client requested HEVC"sv;
 
       respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
       return;
     }
 
-    if (config.monitor.videoFormat == video::format_av1 && video::active_av1_mode == 1) {
+    if (config.monitor.videoFormat == 2 && video::active_av1_mode == 1) {
       BOOST_LOG(warning) << "AV1 is disabled, yet the client requested AV1"sv;
 
-      respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
-      return;
-    }
-
-    if (config.monitor.videoFormat == video::format_mpeg2 && video::probed_codec_modes().mpeg2 < 2) {
-      BOOST_LOG(warning) << "MPEG-2 is disabled, yet the client requested MPEG-2"sv;
-
-      respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
-      return;
-    }
-
-    if (config.monitor.videoFormat == video::format_h263p && video::probed_codec_modes().h263p != 2) {
-      BOOST_LOG(warning) << "H.263+ is disabled, yet the client requested H.263+"sv;
-
-      respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
-      return;
-    }
-
-    if (config.monitor.videoFormat == video::format_h263p && (config.monitor.width <= 0 || config.monitor.height <= 0 || config.monitor.width % 4 != 0 || config.monitor.height % 4 != 0)) {
-      BOOST_LOG(warning) << "H.263+ requires a positive width and height divisible by four"sv;
       respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
       return;
     }
@@ -1285,13 +1339,16 @@ namespace rtsp_stream {
       return;
     }
 
+#ifdef __APPLE__
+    // Some clients supply their final viewport only in ANNOUNCE, especially on resume.
+    if ((session.width != config.monitor.width || session.height != config.monitor.height || session.fps != config.monitor.framerate) && rtsp_server->session_count() == 0) {
+      display_device::configure_headless_display(config.monitor.width, config.monitor.height, config.monitor.framerate);
+    }
+#endif
     auto stream_session = stream::session::alloc(config, session);
-    rtsp_server->insert(stream_session);
-
-    if (stream::session::start(*stream_session, sock.remote_endpoint().address().to_string())) {
+    if (rtsp_server->start_session(stream_session, sock.remote_endpoint().address().to_string())) {
       BOOST_LOG(error) << "Failed to start a streaming session"sv;
 
-      rtsp_server->remove(stream_session);
       respond(sock, session, &option, 500, "Internal Server Error", req->sequenceNumber, {});
       return;
     }
@@ -1337,30 +1394,12 @@ namespace rtsp_stream {
       return;
     }
 
-    std::jthread rtsp_thread {[&shutdown_event] {
-      platf::set_thread_name("rtsp::handler");
-      auto broadcast_shutdown_event = mail::man->event<bool>(mail::broadcast_shutdown);
-
-      while (!shutdown_event->peek()) {
-        server.iterate();
-
-        if (broadcast_shutdown_event->peek()) {
-          server.clear();
-        } else {
-          // cleanup all stopped sessions
-          server.clear(false);
-        }
-      }
-
-      server.clear();
-    }};
-
-    // Wait for shutdown
-    shutdown_event->view();
-
-    // Stop the server and join the server thread
+    auto broadcast_shutdown_event = mail::man->event<bool>(mail::broadcast_shutdown);
+    while (!shutdown_event->peek()) {
+      server.iterate();
+      server.clear(broadcast_shutdown_event->peek());
+    }
     server.stop();
-    rtsp_thread.join();
   }
 
   /**

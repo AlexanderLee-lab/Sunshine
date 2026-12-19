@@ -7,7 +7,7 @@
 
 safe::mail_t mail::man;
 thread_pool_util::ThreadPool task_pool;
-std::atomic<bool> display_cursor {true};  // NOSONAR(cpp:S6012): GCC 15 rejects CTAD after the explicit extern declaration.
+bool display_cursor = true;
 
 #ifdef _WIN32
 nvprefs::nvprefs_interface nvprefs_instance;

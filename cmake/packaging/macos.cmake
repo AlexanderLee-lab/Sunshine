@@ -1,6 +1,8 @@
 # macos specific packaging
 
 if (SUNSHINE_BUILD_HOMEBREW)
+    install(TARGETS sunshine-display-mode RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}" COMPONENT Runtime)
+    install(TARGETS sunshine-status RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}" COMPONENT Runtime)
     install(DIRECTORY "${SUNSHINE_SOURCE_ASSETS_DIR}/macos/assets/"
             DESTINATION "${SUNSHINE_ASSETS_DIR}")
 
@@ -10,6 +12,7 @@ if (SUNSHINE_BUILD_HOMEBREW)
 else()
     # .app build
     set(APPLE_CODESIGN_IDENTITY "" CACHE STRING "Codesign identity, e.g. 'Developer ID Application: Name (TEAMID)'")
+    set(APPLE_CODESIGN_KEYCHAIN "" CACHE FILEPATH "Keychain containing APPLE_CODESIGN_IDENTITY")
 
     # Build an .app
     set(CMAKE_MACOSX_BUNDLE YES)
@@ -20,6 +23,9 @@ else()
 
     install(TARGETS sunshine
         BUNDLE DESTINATION .
+        COMPONENT Runtime)
+    install(TARGETS sunshine-display-mode sunshine-status
+        RUNTIME DESTINATION "${MAC_BUNDLE_CONTENTS}/MacOS"
         COMPONENT Runtime)
 
     if(SUNSHINE_ENABLE_TRAY)
@@ -76,7 +82,9 @@ qt6_deploy_runtime_dependencies(
           endif()
         endfunction()
 
-        fixup_bundle(\"\${_app}\" \"\" \"\")
+        # Plugins are loaded dynamically, so include them when rewriting Qt dependencies.
+        file(GLOB_RECURSE _qt_plugins \"\${_app}/Contents/PlugIns/*.dylib\")
+        fixup_bundle(\"\${_app}\" \"\${_qt_plugins}\" \"\")
 
         # Remove Finder/resource-fork metadata that breaks codesign.
         execute_process(COMMAND /usr/bin/xattr -rc \"\${_app}\")
@@ -93,6 +101,18 @@ qt6_deploy_runtime_dependencies(
 
         # SHOULD_SIGN is set only when publish_release is true or when manually building
         if(\"\$ENV{SHOULD_SIGN}\" STREQUAL \"true\")
+          set(_codesign_keychain_args)
+          if(NOT \"${APPLE_CODESIGN_KEYCHAIN}\" STREQUAL \"\")
+              list(APPEND _codesign_keychain_args --keychain \"${APPLE_CODESIGN_KEYCHAIN}\")
+          endif()
+          set(_codesign_timestamp_args --timestamp)
+          if(\"${APPLE_CODESIGN_IDENTITY}\" STREQUAL \"Sunshine Local Development\")
+              # The local privacy-preserving identity is self-signed and has no
+              # trusted timestamp service. Its certificate remains stable in
+              # the user's login keychain across local rebuilds.
+              set(_codesign_timestamp_args --timestamp=none)
+          endif()
+
           # Sign bundled frameworks and plugins before signing the app itself.
           set(_fw_dir \"\${_app}/Contents/Frameworks\")
           if(EXISTS \"\${_fw_dir}\")
@@ -107,11 +127,14 @@ qt6_deploy_runtime_dependencies(
                   \"\${_app}/Contents/PlugIns/*.dylib\"
               )
               list(APPEND _sign_items \${_framework_items})
+              list(APPEND _sign_items \"\${_app}/Contents/MacOS/sunshine-display-mode\")
+              list(APPEND _sign_items \"\${_app}/Contents/MacOS/sunshine-status\")
 
               foreach(item IN LISTS _sign_items)
                   execute_process(COMMAND /usr/bin/codesign --verbose=2
                       --sign \"${APPLE_CODESIGN_IDENTITY}\" \"\${item}\"
-                      --force --timestamp --options=runtime
+                      \${_codesign_keychain_args}
+                      --force \${_codesign_timestamp_args} --options=runtime
                       RESULT_VARIABLE rc2
                   )
                   if(NOT rc2 EQUAL 0)
@@ -123,8 +146,9 @@ qt6_deploy_runtime_dependencies(
           # Sign the app last
           execute_process(COMMAND /usr/bin/codesign --verbose=2
               --sign \"${APPLE_CODESIGN_IDENTITY}\" \"\${_app}\"
+              \${_codesign_keychain_args}
               --entitlements \"${APPLE_ENTITLEMENTS_FILE}\"
-              --force --timestamp --options=runtime
+              --force \${_codesign_timestamp_args} --options=runtime
               RESULT_VARIABLE rc3
           )
           if(NOT rc3 EQUAL 0)

@@ -376,11 +376,9 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     <tr>
         <td>Description</td>
         <td colspan="2">
-            The type of gamepad to emulate on the host. Automatic selection prefers a matching
-            model profile when the client reports one. Compatible controllers can share a profile
-            across brands and connection types. When a model cannot be matched, Sunshine uses the
-            reported controller family. For an unknown family, Sunshine can select a PlayStation-style
-            controller from motion or touchpad support. The default is an Xbox-style controller.
+            The type of gamepad to emulate on the host. Automatic selection uses the controller type
+            reported by the client. If the type is unknown, Sunshine can select a PlayStation-style
+            controller from reported motion or touchpad support; otherwise it uses an Xbox-style controller.
             @note{When gamepad_driver is `vigembus` on Windows, only auto, x360, and ds4 are available.}
         </td>
     </tr>
@@ -751,6 +749,29 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
         <td>Example</td>
         <td colspan="2">@code{}
             native_pen_touch = enabled
+            @endcode</td>
+    </tr>
+</table>
+
+### clipboard_sync
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            When enabled, Sunshine exchanges file clipboard offers with paired Moonlight clients and transfers file contents over the paired HTTPS connection.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            clipboard_sync = enabled
             @endcode</td>
     </tr>
 </table>
@@ -1766,55 +1787,6 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
 </table>
 
-### web_ui_base_path
-
-<table>
-    <tr>
-        <td>Description</td>
-        <td colspan="2">
-            Path prefix under which a reverse proxy serves the Web UI, for example `/sunshine/`.
-            <br><br>
-            Requests whose path starts with this prefix are served as the Web UI under that prefix: the prefix is
-            removed before routing, pages, assets and API calls stay under it, and redirects keep it. Any other
-            request is direct access and works as if no prefix were configured, so local links such as the
-            system tray's `https://localhost:47990/pin` keep working.
-            <br><br>
-            The proxy must forward the prefix unchanged instead of stripping it. With nginx, give `proxy_pass` no
-            URI part:
-            @code{}
-            location /sunshine/ {
-                proxy_pass https://127.0.0.1:47990;
-            }
-            @endcode
-            The prefix can be an existing page name, such as `/apps/` or `/welcome/`. Every request under the
-            prefix is then routed only by its path after the prefix: `/apps/` opens the home page and the
-            Applications page is at `/apps/apps`, also when accessed directly. With `/welcome/`, the welcome page
-            is at `/welcome/welcome`. A prefix such as `/pin/` also moves the system tray's `/pin` link under the
-            prefix, where it opens the home page.
-            <br><br>
-            The value must be an absolute path. Each segment may contain only ASCII letters, digits, `-`, `.`,
-            `_` and `~`; `.` and `..` segments are not allowed, and the first segment cannot be `api`, `assets`
-            or `images`. The value cannot be exactly `/logout` (or `/logout/`), because the Web UI's Logout action
-            navigates to that path; a longer prefix such as `/logout/proxy` is allowed. An invalid value is
-            ignored with a warning in the log and the Web UI is served from the root.
-            <br><br>
-            @note{If the proxy serves the Web UI from another origin, add that origin to
-            [csrf_allowed_origins](#csrf_allowed_origins). [origin_web_ui_allowed](#origin_web_ui_allowed) applies
-            to the address of the proxy.}
-        </td>
-    </tr>
-    <tr>
-        <td>Default</td>
-        <td colspan="2">Empty, the Web UI is served from the root</td>
-    </tr>
-    <tr>
-        <td>Example</td>
-        <td colspan="2">@code{}
-            web_ui_base_path = /sunshine/
-            @endcode</td>
-    </tr>
-</table>
-
 ### external_ip
 
 <table>
@@ -2332,88 +2304,6 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
 </table>
 
-### mpeg2_mode
-
-<table>
-    <tr>
-        <td>Description</td>
-        <td colspan="2">
-            Allows any client implementing the Sunshine codec extension to request MPEG-2/H.262 video streams.
-            Support is unadvertised by default and must be enabled here. Sunshine probes MPEG-2 independently of
-            H.264, preferring the selected backend before trying other available backends. Enabling H.263+ does not
-            displace a working hardware MPEG-2 encoder. Streams using different encoder backends use separate
-            capture workers.
-            @warning{MPEG-2 may be more CPU-intensive to encode than modern hardware-accelerated codecs when hardware
-            encoding is unavailable.}
-        </td>
-    </tr>
-    <tr>
-        <td>Default</td>
-        <td colspan="2">@code{}
-            0
-            @endcode</td>
-    </tr>
-    <tr>
-        <td>Example</td>
-        <td colspan="2">@code{}
-            mpeg2_mode = 2
-            @endcode</td>
-    </tr>
-    <tr>
-        <td rowspan="3">Choices</td>
-        <td>0</td>
-        <td>preserve modern codec automatic selection and keep MPEG-2 unadvertised</td>
-    </tr>
-    <tr>
-        <td>1</td>
-        <td>do not advertise support for MPEG-2</td>
-    </tr>
-    <tr>
-        <td>2</td>
-        <td>advertise support for MPEG-2/H.262 video after a successful encoder probe</td>
-    </tr>
-</table>
-
-### h263p_mode
-
-<table>
-    <tr>
-        <td>Description</td>
-        <td colspan="2">
-            Allows any client implementing the Sunshine codec extension to request H.263+ video streams.
-            Support is unadvertised by default and must be enabled here. Sunshine selects and probes its H.263+
-            backend independently of MPEG-2 and modern codecs; H.264 support is not a prerequisite.
-            The stream width and height must both be multiples of four after applying any resolution cap.
-            @warning{H.263+ uses software encoding in Sunshine and may reduce host performance.}
-        </td>
-    </tr>
-    <tr>
-        <td>Default</td>
-        <td colspan="2">@code{}
-            0
-            @endcode</td>
-    </tr>
-    <tr>
-        <td>Example</td>
-        <td colspan="2">@code{}
-            h263p_mode = 2
-            @endcode</td>
-    </tr>
-    <tr>
-        <td rowspan="3">Choices</td>
-        <td>0</td>
-        <td>preserve modern codec automatic selection and keep H.263+ unadvertised</td>
-    </tr>
-    <tr>
-        <td>1</td>
-        <td>do not advertise support for H.263+</td>
-    </tr>
-    <tr>
-        <td>2</td>
-        <td>advertise support for H.263+ video after a successful encoder probe</td>
-    </tr>
-</table>
-
 ### capture
 
 <table>
@@ -2508,35 +2398,6 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
         <td>Example</td>
         <td colspan="2">@code{}
             fp16_sdr_gamma_encoded = enabled
-            @endcode</td>
-    </tr>
-</table>
-
-### kms_vblank_capture
-
-<table>
-    <tr>
-        <td>Description</td>
-        <td colspan="2">
-            Capture each frame right after the vertical blank that shows it, instead of on a timer that runs
-            independently of the display. This removes the wait between a new frame appearing and its capture,
-            up to one refresh interval, and avoids repeated or skipped frames when the timer and the display drift
-            against each other. Captures never exceed the framerate requested by the client. When the display
-            refreshes slower than the stream, or waiting for a vertical blank fails, capture falls back to the timer.
-            This is opt-in while the new pacing path gets tested on more GPUs and compositors.
-            @note{Applies to Linux only, with KMS capture.}
-        </td>
-    </tr>
-    <tr>
-        <td>Default</td>
-        <td colspan="2">@code{}
-            disabled
-            @endcode</td>
-    </tr>
-    <tr>
-        <td>Example</td>
-        <td colspan="2">@code{}
-            kms_vblank_capture = enabled
             @endcode</td>
     </tr>
 </table>
@@ -3354,6 +3215,32 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
         <td>Example</td>
         <td colspan="2">@code{}
             vt_realtime = enabled
+            @endcode</td>
+    </tr>
+</table>
+
+### vt_low_latency
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Request VideoToolbox low-latency rate control first.
+            When disabled, the encoder uses standard rate control with encoding speed prioritized,
+            which encoded 1920x1200 HEVC frames in about 4 ms instead of about 7 ms on Apple silicon.
+            @note{This option only applies when using macOS.}
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            disabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            vt_low_latency = enabled
             @endcode</td>
     </tr>
 </table>

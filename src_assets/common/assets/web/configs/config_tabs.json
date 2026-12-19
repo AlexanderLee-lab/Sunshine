@@ -31,6 +31,7 @@
       "mouse": "enabled",
       "high_resolution_scrolling": "enabled",
       "native_pen_touch": "enabled",
+      "clipboard_sync": "enabled",
       "keybindings": "[0x10,0xA0,0x11,0xA2,0x12,0xA4]"
     }
   },
@@ -74,7 +75,6 @@
       "port": 47989,
       "origin_web_ui_allowed": "lan",
       "csrf_allowed_origins": "",
-      "web_ui_base_path": "",
       "external_ip": "",
       "lan_encryption_mode": 0,
       "wan_encryption_mode": 1,
@@ -104,11 +104,8 @@
       "min_threads": 2,
       "hevc_mode": 0,
       "av1_mode": 0,
-      "mpeg2_mode": 0,
-      "h263p_mode": 0,
       "capture": "",
       "fp16_sdr_gamma_encoded": "disabled",
-      "kms_vblank_capture": "disabled",
       "encoder": ""
     }
   },
@@ -155,7 +152,8 @@
     "nameKey": "config.category_videotoolbox_encoder",
     "options": {
       "vt_coder": "auto",
-      "vt_realtime": "enabled"
+      "vt_realtime": "enabled",
+      "vt_low_latency": "disabled"
     }
   },
   {

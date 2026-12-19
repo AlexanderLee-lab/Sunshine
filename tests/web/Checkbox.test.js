@@ -40,22 +40,12 @@ describe('Checkbox', () => {
     expect(wrapper.findAll('.form-text')[1].text()).toBe('config.test-option_desc')
   })
 
-  it.each([
-    ['false', 'true'],
-    ['off', 'on'],
-    ['disabled', 'enabled'],
-    ['0', '1'],
-    [0, 1],
-    [false, true],
-  ])('preserves the representation of %j when toggled', async (disabled, enabled) => {
-    const wrapper = mountCheckbox({ modelValue: disabled })
-    const input = wrapper.get('input')
+  it('preserves string values when the checkbox changes', async () => {
+    const wrapper = mountCheckbox({ modelValue: 'false' })
 
-    await input.setValue(true)
-    await wrapper.setProps({ modelValue: enabled })
-    await input.setValue(false)
+    await wrapper.get('input').setValue(true)
 
-    expect(wrapper.emitted('update:modelValue')).toEqual([[enabled], [disabled]])
+    expect(wrapper.emitted('update:modelValue')).toEqual([['true']])
   })
 
   it('supports inverted values without changing their type', async () => {

@@ -83,10 +83,9 @@ if(CUDA_FOUND)
 endif()
 
 # libdrm headers are required for DRM (KMS), Wayland, Vulkan, and PipeWire
-# (KWin, Portal). The library itself is linked for DRM (KMS), for Wayland,
+# (KWin, Portal). The library itself is linked for DRM (KMS) and for Wayland,
 # where capture queries the render node's PCI identity to choose between
-# zero-copy VRAM and the RAM bridge, and for PipeWire, where capture uses
-# DRM syncobjs for explicit sync.
+# zero-copy VRAM and the RAM bridge.
 if(${SUNSHINE_ENABLE_DRM} OR ${SUNSHINE_ENABLE_WAYLAND} OR ${SUNSHINE_ENABLE_VULKAN}
    OR ${SUNSHINE_ENABLE_KWIN} OR ${SUNSHINE_ENABLE_PORTAL})
     find_package(LIBDRM REQUIRED)
@@ -95,8 +94,7 @@ else()
 endif()
 if(LIBDRM_FOUND)
     include_directories(SYSTEM ${LIBDRM_INCLUDE_DIRS})
-    if(${SUNSHINE_ENABLE_DRM} OR ${SUNSHINE_ENABLE_WAYLAND}
-       OR ${SUNSHINE_ENABLE_KWIN} OR ${SUNSHINE_ENABLE_PORTAL})
+    if(${SUNSHINE_ENABLE_DRM} OR ${SUNSHINE_ENABLE_WAYLAND})
         list(APPEND PLATFORM_LIBRARIES ${LIBDRM_LIBRARIES})
     endif()
     if(${SUNSHINE_ENABLE_DRM})
@@ -138,29 +136,16 @@ endif()
 
 # vulkan video encoding (via FFmpeg)
 if(${SUNSHINE_ENABLE_VULKAN})
-    if(SUNSHINE_SYSTEM_VULKAN_HEADERS)
+    if(NOT SUNSHINE_SYSTEM_VULKAN_HEADERS)
+        # use Vulkan headers from build-deps submodule (system headers may be too old, e.g. Ubuntu 22.04)
+        set(VULKAN_HEADERS_DIR "${CMAKE_SOURCE_DIR}/third-party/build-deps/third-party/FFmpeg/Vulkan-Headers/include")
+    else()
         find_package(VulkanHeaders REQUIRED)
         get_target_property(VULKAN_HEADERS_DIR Vulkan::Headers INTERFACE_INCLUDE_DIRECTORIES)
-    elseif(EXISTS "${FFMPEG_PREPARED_BINARIES}/include/vulkan/vulkan.h")
-        set(VULKAN_HEADERS_DIR "${FFMPEG_INCLUDE_DIRS}")
-    else()
-        include("${CMAKE_MODULE_PATH}/dependencies/build_deps.cmake")
-        if(DEFINED CPM_DECLARATION_vulkan_headers)
-            # Keep the package declaration owned by build-deps.
-            set(SUNSHINE_CPM_PACKAGE_LOCK_ENABLED "${CPM_PACKAGE_LOCK_ENABLED}")
-            set(CPM_PACKAGE_LOCK_ENABLED OFF)
-            CPMAddPackage(NAME vulkan_headers DOWNLOAD_ONLY YES)
-            set(CPM_PACKAGE_LOCK_ENABLED "${SUNSHINE_CPM_PACKAGE_LOCK_ENABLED}")
-            unset(SUNSHINE_CPM_PACKAGE_LOCK_ENABLED)
-            set(VULKAN_HEADERS_DIR "${vulkan_headers_SOURCE_DIR}/include")
-        else()
-            # Older build-deps releases pin Vulkan Headers as a Git submodule.
-            set(VULKAN_HEADERS_DIR "${build_deps_SOURCE_DIR}/third-party/FFmpeg/Vulkan-Headers/include")
-        endif()
     endif()
 
     if(NOT EXISTS "${VULKAN_HEADERS_DIR}/vulkan/vulkan.h")
-        message(FATAL_ERROR "Vulkan headers not found in ${VULKAN_HEADERS_DIR}")
+        message(FATAL_ERROR "Vulkan headers not found in build-deps submodule")
     endif()
 
     find_library(VULKAN_LIBRARY NAMES vulkan vulkan-1)
@@ -232,8 +217,7 @@ if(WAYLAND_FOUND)
     add_compile_definitions(SUNSHINE_BUILD_WAYLAND)
 
     if(NOT SUNSHINE_SYSTEM_WAYLAND_PROTOCOLS)
-        CPMAddPackage(NAME wayland_protocols DOWNLOAD_ONLY YES)
-        set(WAYLAND_PROTOCOLS_DIR "${wayland_protocols_SOURCE_DIR}")
+        set(WAYLAND_PROTOCOLS_DIR "${CMAKE_SOURCE_DIR}/third-party/wayland-protocols")
     else()
         pkg_get_variable(WAYLAND_PROTOCOLS_DIR wayland-protocols pkgdatadir)
         pkg_check_modules(WAYLAND_PROTOCOLS wayland-protocols REQUIRED)
@@ -241,8 +225,7 @@ if(WAYLAND_FOUND)
 
     GEN_WAYLAND("${WAYLAND_PROTOCOLS_DIR}" "unstable/xdg-output" xdg-output-unstable-v1)
     GEN_WAYLAND("${WAYLAND_PROTOCOLS_DIR}" "unstable/linux-dmabuf" linux-dmabuf-unstable-v1)
-    CPMAddPackage(NAME wlr_protocols DOWNLOAD_ONLY YES)
-    GEN_WAYLAND("${wlr_protocols_SOURCE_DIR}" "unstable" wlr-screencopy-unstable-v1)
+    GEN_WAYLAND("${CMAKE_SOURCE_DIR}/third-party/wlr-protocols" "unstable" wlr-screencopy-unstable-v1)
 
     include_directories(
             SYSTEM
@@ -305,9 +288,8 @@ set(KWIN_FOUND OFF)
 if(PIPEWIRE_FOUND AND WAYLAND_FOUND AND ${SUNSHINE_ENABLE_KWIN})
     set(KWIN_FOUND ON)
     add_compile_definitions(SUNSHINE_BUILD_KWIN)
-    CPMAddPackage(NAME plasma_wayland_protocols DOWNLOAD_ONLY YES)
-    GEN_WAYLAND("${plasma_wayland_protocols_SOURCE_DIR}/src/protocols" "" kde-output-order-v1)
-    GEN_WAYLAND("${plasma_wayland_protocols_SOURCE_DIR}/src/protocols" "" zkde-screencast-unstable-v1)
+    GEN_WAYLAND("${CMAKE_SOURCE_DIR}/third-party/plasma-wayland-protocols/src/protocols" "" kde-output-order-v1)
+    GEN_WAYLAND("${CMAKE_SOURCE_DIR}/third-party/plasma-wayland-protocols/src/protocols" "" zkde-screencast-unstable-v1)
     list(APPEND PLATFORM_TARGET_FILES
             "${CMAKE_SOURCE_DIR}/src/platform/linux/kwingrab.cpp")
 elseif(${SUNSHINE_ENABLE_KWIN} AND NOT WAYLAND_FOUND)

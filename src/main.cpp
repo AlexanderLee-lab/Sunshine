@@ -13,8 +13,10 @@
 
 // platform includes
 #ifdef __APPLE__
+  #include "platform/macos/clipboard_file_offer.h"
   #include "platform/macos/misc.h"
 
+  #include <CoreFoundation/CoreFoundation.h>
   #include <mach-o/dyld.h>
 #endif
 #ifdef __linux__
@@ -35,6 +37,7 @@
 #include "confighttp.h"
 #include "display_device.h"
 #include "entry_handler.h"
+#include "file_transfer.h"
 #include "globals.h"
 #include "httpcommon.h"
 #include "logging.h"
@@ -42,6 +45,8 @@
 #include "nvhttp.h"
 #include "platform/permissions.h"
 #include "process.h"
+#include "rtsp.h"
+#include "stream.h"
 #include "system_tray.h"
 #include "upnp.h"
 #include "video.h"
@@ -157,9 +162,37 @@ void mainThreadLoop(const std::shared_ptr<safe::event_t<bool>> &shutdown_event) 
 #endif
 
   if (!run_loop) {
+#ifdef __APPLE__
+    // macOS screen capture and display changes still need the main run loop
+    // when a separate control shell owns the menu bar icon.
+    BOOST_LOG(info) << "Starting macOS main loop without the system tray"sv;
+    CFRunLoopTimerRef idle_timer = CFRunLoopTimerCreate(
+      kCFAllocatorDefault,
+      CFAbsoluteTimeGetCurrent() + 1.0,
+      1.0,
+      0,
+      0,
+      [](CFRunLoopTimerRef, void *) {
+      },
+      nullptr
+    );
+    if (idle_timer) {
+      CFRunLoopAddTimer(CFRunLoopGetCurrent(), idle_timer, kCFRunLoopDefaultMode);
+    }
+    while (!shutdown_event->peek()) {
+      if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0, false) == kCFRunLoopRunFinished) {
+        shutdown_event->view(1s);
+      }
+    }
+    if (idle_timer) {
+      CFRunLoopTimerInvalidate(idle_timer);
+      CFRelease(idle_timer);
+    }
+#else
     BOOST_LOG(info) << "No main thread features enabled, skipping event loop"sv;
     // Wait for shutdown
     shutdown_event->view();
+#endif
     return;
   }
 
@@ -496,6 +529,25 @@ int main(int argc, char *argv[]) {
   std::jthread configThread {confighttp::start};
   std::jthread rtspThread {rtsp_stream::start};
 
+#ifdef __APPLE__
+  std::jthread file_clipboard_thread([](std::stop_token stop) {
+    platf::set_thread_name("file_clipboard");
+    while (!stop.stop_requested()) {
+      const bool has_session = config::input.clipboard_sync && rtsp_stream::session_count() > 0;
+      if (has_session) {
+        if (const auto registered = platf::macos::read_clipboard_file_offer_if_changed()) {
+          if (file_transfer::global_store().add(*registered)) {
+            stream::publish_file_offer(registered->offer);
+          }
+        }
+        std::this_thread::sleep_for(300ms);
+      } else {
+        std::this_thread::sleep_for(1s);
+      }
+    }
+  });
+#endif
+
 #ifdef _WIN32
   // If we're using the default port and GameStream is enabled, warn the user
   if (config::sunshine.port == 47989 && is_gamestream_enabled()) {
@@ -546,6 +598,14 @@ int main(int argc, char *argv[]) {
   }
 
   mainThreadLoop(shutdown_event);
+
+#ifdef __APPLE__
+  file_clipboard_thread.request_stop();
+  if (file_clipboard_thread.joinable()) {
+    file_clipboard_thread.join();
+  }
+#endif
+  file_transfer::clear_remote_transfers();
 
   permission_watcher.request_stop();
   if (permission_watcher.joinable()) {

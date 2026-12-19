@@ -4,17 +4,19 @@
  */
 
 // standard includes
-#include <algorithm>
 #include <array>
 #include <cstring>
 #include <fstream>
 #include <future>
+#include <limits>
 #include <optional>
 #include <queue>
+#include <string_view>
 #include <utility>
 
 // lib includes
 #include <boost/endian/arithmetic.hpp>
+#include <nlohmann/json.hpp>
 #include <openssl/err.h>
 #include <rs.h>
 
@@ -24,11 +26,13 @@
 // local includes
 #include "config.h"
 #include "display_device.h"
+#include "file_transfer.h"
 #include "globals.h"
 #include "input.h"
 #include "logging.h"
 #include "network.h"
 #include "platform/common.h"
+#include "printer_bridge.h"
 #include "process.h"
 #include "stream.h"
 #include "sync.h"
@@ -52,8 +56,9 @@ constexpr int IDX_SET_MOTION_EVENT = 13;  ///< Control-stream message index for 
 constexpr int IDX_SET_RGB_LED = 14;  ///< Control-stream message index for set rgb led.
 constexpr int IDX_SET_ADAPTIVE_TRIGGERS = 15;  ///< Control-stream message index for set adaptive triggers.
 constexpr int IDX_SET_PLAYER_LEDS = 16;  ///< Control-stream message index for set player indicator LEDs.
+constexpr int IDX_CLIPBOARD = 17;  ///< Control-stream message index for Sunshine clipboard extensions.
 
-static const std::array<short, 17> packetTypes = {
+static const std::array<short, 18> packetTypes = {
   0x0305,  // Start A
   0x0307,  // Start B
   0x0301,  // Invalidate reference frames
@@ -71,6 +76,7 @@ static const std::array<short, 17> packetTypes = {
   0x5502,  // Set RGB LED (Sunshine protocol extension)
   0x5503,  // Set Adaptive triggers (Sunshine protocol extension)
   0x5504,  // Set player indicator LEDs (Sunshine protocol extension)
+  0x5508,  // Clipboard sync (Sunshine protocol extension)
 };
 
 namespace asio = boost::asio;
@@ -414,13 +420,7 @@ namespace stream {
     //   broadcast_ctx_t refers to control_server_t
     // Therefore, iterate is implemented further down the source file
     /**
-     * @brief Service the control socket once and dispatch the resulting ENet event to its session.
-     *
-     * Every event refreshes the session's inbound inactivity deadline (`pingTimeout`). A connect event also
-     * configures the peer's ENet retry timeout, which is separate from that deadline. ENet's defaults are floors:
-     * the minimum is the larger of ENet's default minimum (5 s) and `ping_timeout`, so a short outage does not drop
-     * the client, and the maximum is the larger of ENet's default maximum (30 s) and `ping_timeout`. A
-     * `ping_timeout` below the defaults therefore never ends an active session earlier than ENet would.
+     * @brief Visit each active control server session.
      *
      * @param timeout Maximum time to wait for the operation.
      */
@@ -635,6 +635,43 @@ namespace stream {
   }
 
   /**
+   * @brief Send a JSON printer bridge response using the session's negotiated control encryption.
+   */
+  bool send_printer_response(control_server_t *server, session_t *session, const nlohmann::json &value) {
+    constexpr std::size_t max_json_size = 32 * 1024;
+    const auto body = value.dump();
+    if (!session->control.peer || body.size() > std::numeric_limits<std::uint16_t>::max() || body.size() > max_json_size) {
+      return false;
+    }
+    std::string plaintext;
+    plaintext.resize(sizeof(control_header_v2) + body.size());
+    const auto type = printer_bridge::CONTROL_PRINTER_RESPONSE;
+    const auto payload_length = static_cast<std::uint16_t>(body.size());
+    std::memcpy(plaintext.data(), &type, sizeof(type));
+    std::memcpy(plaintext.data() + sizeof(type), &payload_length, sizeof(payload_length));
+    std::memcpy(plaintext.data() + sizeof(control_header_v2), body.data(), body.size());
+
+    std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(max_json_size + sizeof(control_header_v2)) + crypto::cipher::tag_size> encrypted_payload;
+    const auto payload = encode_control(session, plaintext, encrypted_payload);
+    return !payload.empty() && server->send(payload, session->control.peer) == 0;
+  }
+
+  nlohmann::json printer_operation_response(std::string_view operation, const printer_bridge::operation_result_t &result) {
+    nlohmann::json response {
+      {"version", printer_bridge::PROTOCOL_VERSION},
+      {"type", "printer_response"},
+      {"transport", "ipp"},
+      {"op", operation},
+      {"ok", result.ok},
+      {"message", result.message},
+    };
+    if (result.status) {
+      response["status"] = printer_bridge::to_json(*result.status);
+    }
+    return response;
+  }
+
+  /**
    * @brief Start periodic mDNS and service-discovery broadcasts.
    *
    * @param ctx Native context object used by the operation or callback.
@@ -649,6 +686,74 @@ namespace stream {
   void end_broadcast(broadcast_ctx_t &ctx);
 
   static auto broadcast = safe::make_shared<broadcast_ctx_t>(start_broadcast, end_broadcast);
+
+  namespace {
+    int send_clipboard_frame(session_t *session, std::uint8_t kind, std::string_view body) {
+      if (!session || !session->control.peer || session->config.controlProtocolType != 13 || body.size() > file_transfer::MAX_CLIPBOARD_PAYLOAD) {
+        return -1;
+      }
+
+      const auto frame_size = 10 + body.size();
+      std::vector<std::uint8_t> frame(frame_size);
+      frame[0] = file_transfer::CLIPBOARD_WIRE_VERSION;
+      frame[1] = kind;
+      const auto length = static_cast<std::uint32_t>(body.size());
+      frame[6] = static_cast<std::uint8_t>(length);
+      frame[7] = static_cast<std::uint8_t>(length >> 8);
+      frame[8] = static_cast<std::uint8_t>(length >> 16);
+      frame[9] = static_cast<std::uint8_t>(length >> 24);
+      std::memcpy(frame.data() + 10, body.data(), body.size());
+
+      std::vector<std::uint8_t> plaintext(sizeof(control_header_v2) + frame.size());
+      auto *header = reinterpret_cast<control_header_v2 *>(plaintext.data());
+      header->type = packetTypes[IDX_CLIPBOARD];
+      header->payloadLength = static_cast<std::uint16_t>(frame.size());
+      std::memcpy(header->payload(), frame.data(), frame.size());
+
+      std::array<std::uint8_t, 65536> encrypted_payload {};
+      const auto encrypted = encode_control(session, std::string_view {reinterpret_cast<const char *>(plaintext.data()), plaintext.size()}, encrypted_payload);
+      if (encrypted.empty() || session->broadcast_ref->control_server.send(encrypted, session->control.peer)) {
+        return -1;
+      }
+      return 0;
+    }
+  }  // namespace
+
+  void publish_file_offer(const file_transfer::offer_t &offer) {
+    const auto json = file_transfer::to_json(offer).dump();
+    auto ref = broadcast.ref_if_active();
+    if (!ref) {
+      return;
+    }
+    auto sessions_lock = ref->control_server._sessions.lock();
+    for (auto *session : *ref->control_server._sessions) {
+      if (send_clipboard_frame(session, file_transfer::CLIPBOARD_KIND_FILE_OFFER, json) != 0) {
+        BOOST_LOG(debug) << "File offer was not sent to an active client"sv;
+      }
+    }
+  }
+
+  bool send_file_pull(const file_transfer::pull_request_t &request) {
+    const auto payload = nlohmann::json {
+      {"ticket", request.ticket},
+      {"id", request.offer_id},
+      {"index", request.index},
+      {"offset", request.offset},
+      {"length", request.length},
+    }
+                           .dump();
+    auto ref = broadcast.ref_if_active();
+    if (!ref) {
+      return false;
+    }
+    auto sessions_lock = ref->control_server._sessions.lock();
+    for (auto *session : *ref->control_server._sessions) {
+      if (session->launch_session_id == request.session_id) {
+        return send_clipboard_frame(session, file_transfer::CLIPBOARD_KIND_FILE_PULL, payload) == 0;
+      }
+    }
+    return false;
+  }
 
   /**
    * @brief Parse a control message from an ENet packet.
@@ -790,19 +895,7 @@ namespace stream {
           }
           break;
         case ENET_EVENT_TYPE_CONNECT:
-          {
-            BOOST_LOG(info) << "CLIENT CONNECTED"sv;
-            // Without this the peer keeps ENet's default timeout (5 s minimum), so a short network outage
-            // drops the client even though the session itself tolerates ping_timeout. Extend ENet's retry
-            // window when the session's inactivity timeout needs more time; never shorten ENet's defaults.
-            const auto ping_timeout = static_cast<enet_uint32>(config::stream.ping_timeout.count());
-            enet_peer_timeout(
-              event.peer,
-              0,
-              std::max<enet_uint32>(ENET_PEER_TIMEOUT_MINIMUM, ping_timeout),
-              std::max<enet_uint32>(ENET_PEER_TIMEOUT_MAXIMUM, ping_timeout)
-            );
-          }
+          BOOST_LOG(info) << "CLIENT CONNECTED"sv;
           break;
         case ENET_EVENT_TYPE_DISCONNECT:
           BOOST_LOG(info) << "CLIENT DISCONNECTED"sv;
@@ -1209,8 +1302,70 @@ namespace stream {
    * @param server RTSP server instance handling the request.
    */
   void controlBroadcastThread(control_server_t *server) {
+    server->map(printer_bridge::CONTROL_PRINTER_REQUEST, [server](session_t *session, const std::string_view &payload) {
+      nlohmann::json request;
+      try {
+        request = nlohmann::json::parse(payload);
+      } catch (const nlohmann::json::exception &) {
+        send_printer_response(server, session, {
+                                                 {"version", printer_bridge::PROTOCOL_VERSION},
+                                                 {"type", "printer_response"},
+                                                 {"transport", "ipp"},
+                                                 {"op", "unknown"},
+                                                 {"ok", false},
+                                                 {"message", "Malformed printer bridge request"},
+                                               });
+        return;
+      }
+      const auto operation = request.is_object() && request.contains("op") && request.at("op").is_string() ? request.at("op").get<std::string>() : std::string {};
+      const auto identity = session->client_cert;
+      if (operation == "list") {
+        auto response = nlohmann::json {
+          {"version", printer_bridge::PROTOCOL_VERSION},
+          {"type", "printer_response"},
+          {"transport", "ipp"},
+          {"op", "list"},
+          {"ok", true},
+          {"message", ""},
+          {"printers", printer_bridge::to_json(printer_bridge::host_service().list())["printers"]},
+        };
+        send_printer_response(server, session, response);
+        return;
+      }
+
+      printer_bridge::operation_result_t result {.ok = false, .message = "Unknown printer bridge operation"};
+      if (operation == "begin" && request.contains("job")) {
+        if (const auto job = printer_bridge::job_from_json(request.at("job"))) {
+          result = printer_bridge::host_service().begin(identity, *job);
+        } else {
+          result.message = "Malformed print job";
+        }
+      } else if (operation == "status" || operation == "cancel") {
+        const auto job_id = request.contains("job_id") && request.at("job_id").is_string() ? request.at("job_id").get<std::string>() : std::string {};
+        result = operation == "status" ? printer_bridge::host_service().status(identity, job_id) : printer_bridge::host_service().cancel(identity, job_id);
+      } else if (operation != "begin") {
+        result.message = "Unknown printer bridge operation";
+      } else {
+        result.message = "Missing print job";
+      }
+      send_printer_response(server, session, printer_operation_response(operation, result));
+    });
+
+    server->map(printer_bridge::CONTROL_PRINTER_DATA, [server](session_t *session, const std::string_view &payload) {
+      const auto frame = printer_bridge::data_frame_from_bytes(payload);
+      printer_bridge::operation_result_t result {.ok = false, .message = "Malformed print data frame"};
+      if (frame) {
+        result = printer_bridge::host_service().append(session->client_cert, frame->job_id, frame->offset, frame->data, frame->last);
+      }
+      send_printer_response(server, session, printer_operation_response("data", result));
+    });
+
     server->map(packetTypes[IDX_PERIODIC_PING], [](session_t *session, const std::string_view &payload) {
       BOOST_LOG(verbose) << "type [IDX_PERIODIC_PING]"sv;
+    });
+
+    server->map(packetTypes[IDX_CLIPBOARD], [](session_t *session, const std::string_view &payload) {
+      file_transfer::handle_clipboard_payload(session->launch_session_id, session->client_cert, payload);
     });
 
     server->map(packetTypes[IDX_START_A], [&](session_t *session, const std::string_view &payload) {
@@ -1619,58 +1774,6 @@ namespace stream {
     observer.join();
     return matched;
   }
-
-  /**
-   * @brief Accept a loopback ENet client on a test control server and read the retry timeout it configured.
-   *
-   * Registers one session with session-ID matching, binds the control server to an ephemeral loopback port and
-   * services a local ENet client with the matching connect data until `control_server_t::iterate()` accepts it.
-   *
-   * @return Minimum and maximum ENet retry timeout of the accepted server peer in milliseconds, or `std::nullopt`
-   *         when no peer was accepted within two seconds.
-   */
-  std::optional<std::pair<std::uint32_t, std::uint32_t>> test_accepted_peer_timeout() {
-    constexpr std::uint32_t connect_data = 0x5E551D01;
-
-    auto session = std::make_unique<session_t>();
-    session->config.mlFeatureFlags = ML_FF_SESSION_ID_V1;
-    session->control.connect_data = connect_data;
-
-    control_server_t server;
-    if (server.bind(net::af_e::IPV4, 0)) {
-      return std::nullopt;
-    }
-    {
-      auto lg = server._sessions.lock();
-      server._sessions->push_back(session.get());
-    }
-
-    net::host_t client {enet_host_create(AF_INET, nullptr, 1, 1, 0, 0)};
-    if (!client) {
-      return std::nullopt;
-    }
-    // Keep the bound IPv4 address and port and replace only the wildcard host with loopback.
-    ENetAddress address = server._host->address;
-    reinterpret_cast<sockaddr_in *>(&address.address)->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (!enet_host_connect(client.get(), &address, 1, connect_data)) {
-      return std::nullopt;
-    }
-
-    std::optional<std::pair<std::uint32_t, std::uint32_t>> timeout;
-    const auto deadline = std::chrono::steady_clock::now() + 2s;
-    while (!timeout && std::chrono::steady_clock::now() < deadline) {
-      ENetEvent event;
-      enet_host_service(client.get(), &event, 10);
-      server.iterate(10ms);
-      if (session->control.peer) {
-        timeout = std::pair {session->control.peer->timeoutMinimum, session->control.peer->timeoutMaximum};
-      }
-    }
-
-    auto lg = server._peer_to_session.lock();
-    server._peer_to_session->clear();
-    return timeout;
-  }
 #endif
 
   /**
@@ -2000,7 +2103,7 @@ namespace stream {
    */
   void audioBroadcastThread(udp::socket &sock) {
     auto shutdown_event = mail::man->event<bool>(mail::broadcast_shutdown);
-    auto packets = mail::man->queue<audio::packet_t>(mail::audio_packets, audio::max_queued_packets);
+    auto packets = mail::man->queue<audio::packet_t>(mail::audio_packets);
 
     audio_packet_t audio_packet;
     fec::rs_t rs {reed_solomon_new(RTPA_DATA_SHARDS, RTPA_FEC_SHARDS)};
@@ -2182,7 +2285,7 @@ namespace stream {
     broadcast_shutdown_event->raise(true);
 
     auto video_packets = mail::man->queue<video::packet_t>(mail::video_packets);
-    auto audio_packets = mail::man->queue<audio::packet_t>(mail::audio_packets, audio::max_queued_packets);
+    auto audio_packets = mail::man->queue<audio::packet_t>(mail::audio_packets);
 
     // Minimize delay stopping video/audio threads
     video_packets->stop();
@@ -2194,9 +2297,8 @@ namespace stream {
     ctx.video_sock.close();
     ctx.audio_sock.close();
 
-    video_packets.reset();
-    audio_packets.reset();
-
+    // Retain the stopped queues until workers exit. A worker starting late
+    // must find the stopped queue instead of creating a new, active one.
     BOOST_LOG(debug) << "Waiting for main listening thread to end..."sv;
     ctx.recv_thread.join();
     BOOST_LOG(debug) << "Waiting for main video thread to end..."sv;

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cstdlib>
 #include <mutex>
 #include <optional>
 #include <regex>
@@ -25,6 +26,7 @@
 
 // local includes
 #include "audio.h"
+#include "globals.h"
 #include "platform/common.h"
 #include "rtsp.h"
 
@@ -36,6 +38,8 @@
 #endif
 
 #ifdef __APPLE__
+  #include "platform/macos/display_helpers.h"
+
   #include <display_device/macos/display_power.h>
   #include <display_device/macos/mac_api_layer.h>
   #include <display_device/macos/mac_display_device.h>
@@ -949,7 +953,225 @@ namespace display_device {
     return mapped_name;
   }
 
+#ifdef __APPLE__
+  namespace {
+    /**
+     * @brief State of the virtual screen raised for a headless stream.
+     *
+     * The RemoteDisplay launcher sets SUNSHINE_ON_DEMAND_DISPLAY=1. When a client
+     * starts or resumes a stream and no screen is online, Sunshine starts the
+     * virtual screen job, then stops it after no stream has run for the idle timeout.
+     */
+    struct on_demand_display_t {
+      std::mutex mutex;
+      bool active {false};
+      bool idle {false};
+      std::chrono::steady_clock::time_point idle_since {};
+    } ON_DEMAND_DISPLAY;
+
+    bool on_demand_display_enabled() {
+      const char *value = std::getenv("SUNSHINE_ON_DEMAND_DISPLAY");
+      return value && std::string_view {value} == "1";
+    }
+
+    std::chrono::seconds on_demand_idle_timeout() {
+      constexpr std::chrono::seconds fallback {300};
+      const char *value = std::getenv("SUNSHINE_ON_DEMAND_DISPLAY_IDLE_SECONDS");
+      if (!value || !is_unsigned_integer(value) || std::string_view {value}.size() > 6) {
+        return fallback;
+      }
+      return std::chrono::seconds {std::stoi(value)};
+    }
+
+    void watch_on_demand_display() {
+      bool reschedule = false;
+      {
+        std::lock_guard lock {ON_DEMAND_DISPLAY.mutex};
+        if (!ON_DEMAND_DISPLAY.active) {
+          return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (rtsp_stream::session_count() > 0) {
+          ON_DEMAND_DISPLAY.idle = false;
+          reschedule = true;
+        } else {
+          if (!ON_DEMAND_DISPLAY.idle) {
+            ON_DEMAND_DISPLAY.idle = true;
+            ON_DEMAND_DISPLAY.idle_since = now;
+          }
+          if (now - ON_DEMAND_DISPLAY.idle_since >= on_demand_idle_timeout()) {
+            BOOST_LOG(info) << "No stream for the idle timeout; stopping the on-demand virtual display";
+            platf::display_helpers::stop_on_demand_display();
+            ON_DEMAND_DISPLAY.active = false;
+            ON_DEMAND_DISPLAY.idle = false;
+          } else {
+            reschedule = true;
+          }
+        }
+      }
+      if (reschedule) {
+        task_pool.pushDelayed(watch_on_demand_display, std::chrono::seconds {5});
+      }
+    }
+
+    void track_on_demand_display_locked() {
+      const bool was_active = ON_DEMAND_DISPLAY.active;
+      ON_DEMAND_DISPLAY.active = true;
+      ON_DEMAND_DISPLAY.idle = false;
+      if (!was_active) {
+        task_pool.pushDelayed(watch_on_demand_display, std::chrono::seconds {5});
+      }
+    }
+
+    /** @brief Make sure the incoming stream has a screen to capture. */
+    void ensure_on_demand_display() {
+      if (!on_demand_display_enabled()) {
+        return;
+      }
+      std::lock_guard lock {ON_DEMAND_DISPLAY.mutex};
+      if (platf::display_helpers::headless_display_id()) {
+        // Our virtual screen, possibly left by an earlier Sunshine instance, is adopted
+        // so the idle timeout still removes it.
+        track_on_demand_display_locked();
+        return;
+      }
+      if (platf::display_helpers::physical_display_count() > 0) {
+        // A physical screen is used as is.
+        if (ON_DEMAND_DISPLAY.active) {
+          track_on_demand_display_locked();
+        }
+        return;
+      }
+      // Other tools' virtual screens (CrossDesk, UU) do not count: their size follows
+      // their own clients, so Sunshine streams from its own screen instead.
+      BOOST_LOG(info) << "No physical screen is online for the incoming stream; starting the on-demand virtual display";
+      if (!platf::display_helpers::start_on_demand_display(std::chrono::seconds {10})) {
+        BOOST_LOG(warning) << "On-demand virtual display did not come online";
+        return;
+      }
+      BOOST_LOG(info) << "On-demand virtual display is online";
+      track_on_demand_display_locked();
+    }
+
+    /**
+     * @brief Desktop size the current stream asked for.
+     *
+     * Another remote tool (UU, CrossDesk, System Settings) can switch the shared virtual
+     * screen while a stream runs. The guard restores the client's size, but only after the
+     * change is seen twice, with a cooldown, and a few times per stream at most, so it can
+     * never keep reconfiguring the screen.
+     */
+    struct headless_target_t {
+      bool active {false};
+      bool scheduled {false};
+      bool gave_up {false};
+      int width {};
+      int height {};
+      int fps {};
+      int mismatches {};
+      int corrections {};
+      std::chrono::steady_clock::time_point armed_at {};
+      std::chrono::steady_clock::time_point last_request {};
+    } HEADLESS_TARGET;  // Guarded by DD_DATA.mutex.
+
+    constexpr std::chrono::seconds headless_guard_interval {5};
+    // The session starts a moment after the display is configured.
+    constexpr std::chrono::seconds headless_guard_grace {15};
+
+    void guard_headless_display() {
+      {
+        std::lock_guard lock {DD_DATA.mutex};
+        auto &target = HEADLESS_TARGET;
+        const auto now = std::chrono::steady_clock::now();
+        if (!target.active || (rtsp_stream::session_count() == 0 && now - target.armed_at >= headless_guard_grace)) {
+          target.active = false;
+          target.scheduled = false;
+          return;
+        }
+        const auto id = platf::display_helpers::headless_display_id();
+        if (id && !target.gave_up) {
+          if (platf::display_helpers::headless_display_matches(id, target.width, target.height, target.fps)) {
+            target.mismatches = 0;
+          } else {
+            ++target.mismatches;
+            const auto since = std::chrono::duration_cast<std::chrono::seconds>(now - target.last_request);
+            if (headless_guard_should_correct(target.mismatches, target.corrections, since)) {
+              ++target.corrections;
+              target.mismatches = 0;
+              target.last_request = now;
+              BOOST_LOG(warning) << "Headless desktop was changed during the stream; restoring "
+                                 << target.width << 'x' << target.height << " (" << target.corrections << '/'
+                                 << headless_guard_max_corrections << ')';
+              platf::display_helpers::prepare_headless_display(id, target.width, target.height, target.fps);
+            } else if (target.corrections >= headless_guard_max_corrections) {
+              target.gave_up = true;
+              BOOST_LOG(warning) << "Another program keeps changing the headless desktop; leaving it as is for this stream";
+            }
+          }
+        }
+      }
+      task_pool.pushDelayed(guard_headless_display, headless_guard_interval);
+    }
+
+    /** @brief Remember the stream's size and make sure the guard runs. Caller holds DD_DATA.mutex. */
+    void arm_headless_guard_locked(int width, int height, int fps) {
+      auto &target = HEADLESS_TARGET;
+      const auto now = std::chrono::steady_clock::now();
+      target.active = true;
+      target.gave_up = false;
+      target.width = width;
+      target.height = height;
+      target.fps = fps;
+      target.mismatches = 0;
+      target.corrections = 0;
+      target.armed_at = now;
+      target.last_request = now;
+      if (!target.scheduled) {
+        target.scheduled = true;
+        task_pool.pushDelayed(guard_headless_display, headless_guard_interval);
+      }
+    }
+  }  // namespace
+
+  bool headless_guard_should_correct(int consecutive_mismatches, int corrections, std::chrono::seconds since_last_request) {
+    return consecutive_mismatches >= headless_guard_confirmations && corrections < headless_guard_max_corrections &&
+           since_last_request >= headless_guard_cooldown;
+  }
+
+  bool configure_headless_display(int width, int height, int fps) {
+    // The RemoteDisplay launcher enables the managed headless desktop policy.
+    const char *adaptive = std::getenv("SUNSHINE_HEADLESS_ADAPTIVE");
+    if (!adaptive || std::string_view {adaptive} != "1") {
+      return false;
+    }
+
+    std::lock_guard lock {DD_DATA.mutex};
+    const auto id = platf::display_helpers::headless_display_id();
+    if (!id) {
+      return false;
+    }
+    // A delayed restore from a previous client must not override the new viewport.
+    if (DD_DATA.sm_instance) {
+      DD_DATA.sm_instance->stop();
+    }
+    platf::display_helpers::prepare_headless_display(id, width, height, fps);
+    if (platf::display_helpers::headless_request_supported(width, height)) {
+      arm_headless_guard_locked(width, height, fps);
+    } else if (width != 0 || height != 0) {
+      // A portrait or unsupported request leaves the desktop alone, so nothing is enforced.
+      HEADLESS_TARGET.active = false;
+    }
+    return true;
+  }
+#endif
+
   void configure_display(const config::video_t &video_config, const rtsp_stream::launch_session_t &session) {
+#ifdef __APPLE__
+    ensure_on_demand_display();
+    if (configure_headless_display(session.width, session.height, session.fps)) {
+      return;
+    }
+#endif
     const auto result {parse_configuration(video_config, session)};
     if (const auto *parsed_config {std::get_if<SingleDisplayConfiguration>(&result)}; parsed_config) {
       configure_display(*parsed_config);
