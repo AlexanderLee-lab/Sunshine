@@ -4,6 +4,10 @@
 
 本仓库基于上游开源项目 [LizardByte/Sunshine](https://github.com/LizardByte/Sunshine)（延续 **GPL-3.0** 开源协议），围绕 **Apple Silicon（M 系列芯片，macOS 27+）无头远程桌面与低延迟串流** 做了大量深度适配与功能扩展。
 
+## v2026.12.31-macos
+
+本版合入上游 2154659d5（v2026.1230.190632）稳定修复，并新增默认关闭的自适应弱网防抖：基于 Moonlight 原生 FEC 状态（`0x5502`）反馈、AIMD 码率退避与恢复、受带宽硬上限约束的动态 FEC、IDR 冷却与延迟刷新、VideoToolbox 动态码率与峰值限制实时更新，以及按会话隔离的带宽 pacing 发包节流。预编译包要求 Apple Silicon 和 macOS 27.0 或更高版本。
+
 ## v2026.12.19-macos
 
 本版合入上游 30662b32。VideoToolbox 使用双倍时间线和双帧并行改善 4K60 编码，支持 HDR10，修复音频丢失和屏幕采集启动失败。预编译包要求 Apple Silicon 和 macOS 27.0 或更高版本。

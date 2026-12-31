@@ -34,7 +34,7 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "^(Apple)?Clang$")
     # Clang specific compile options
 
-    # Clang doesn't actually complain about this this, so disabling for now
+    # Clang doesn't actually complain about this, so disabling for now
     # list(APPEND SUNSHINE_COMPILE_OPTIONS -Wno-uninitialized)
 
     # Warn for missing positional field initializers but not designated initializers
@@ -161,6 +161,8 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/file_transfer.h"
         "${CMAKE_SOURCE_DIR}/src/printer_bridge.cpp"
         "${CMAKE_SOURCE_DIR}/src/printer_bridge.h"
+        "${CMAKE_SOURCE_DIR}/src/stream_adaptive.cpp"
+        "${CMAKE_SOURCE_DIR}/src/stream_adaptive.h"
         "${CMAKE_SOURCE_DIR}/src/globals.cpp"
         "${CMAKE_SOURCE_DIR}/src/globals.h"
         "${CMAKE_SOURCE_DIR}/src/logging.cpp"
@@ -198,6 +200,9 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/move_by_copy.h"
         "${CMAKE_SOURCE_DIR}/src/system_tray.cpp"
         "${CMAKE_SOURCE_DIR}/src/system_tray.h"
+        "${CMAKE_SOURCE_DIR}/src/update_sources.cpp"
+        "${CMAKE_SOURCE_DIR}/src/updates.cpp"
+        "${CMAKE_SOURCE_DIR}/src/updates.h"
         "${CMAKE_SOURCE_DIR}/src/task_pool.h"
         "${CMAKE_SOURCE_DIR}/src/thread_pool.h"
         "${CMAKE_SOURCE_DIR}/src/thread_safe.h"
@@ -217,6 +222,7 @@ list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_PUBLISHER_NAME="${SUNSHINE_PUBLISHER_N
 list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_PUBLISHER_WEBSITE="${SUNSHINE_PUBLISHER_WEBSITE}")
 list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_PUBLISHER_ISSUE_URL="${SUNSHINE_PUBLISHER_ISSUE_URL}")
 
+include_directories("${CMAKE_CURRENT_BINARY_DIR}/generated")
 include_directories(
         BEFORE
         SYSTEM

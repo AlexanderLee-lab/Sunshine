@@ -4,6 +4,10 @@
 
 This fork is built on top of [LizardByte/Sunshine](https://github.com/LizardByte/Sunshine) (distributed under **GPL-3.0**) and adds a focused set of macOS host adaptations designed for daily **headless Mac mini / Apple Silicon** remote desktop and low-latency streaming with Moonlight.
 
+## v2026.12.31-macos
+
+This build integrates upstream 2154659d5 (v2026.1230.190632) and introduces opt-in adaptive weak-network anti-jitter (disabled by default): native Moonlight FEC status (`0x5502`) feedback, AIMD bitrate pullback/recovery, dynamic FEC within a hard bandwidth cap, IDR cooldown with deferred flush, live VideoToolbox `AverageBitRate` / `DataRateLimits` updates, and per-session packet pacing. The binaries require Apple Silicon and macOS 27.0 or later.
+
 ## v2026.12.19-macos
 
 This build integrates upstream 30662b32. VideoToolbox uses a doubled timeline and two frames in flight for 4K60. It adds HDR10 support, fixes audio loss and retries failed screen capture starts. The binaries require Apple Silicon and macOS 27.0 or later.

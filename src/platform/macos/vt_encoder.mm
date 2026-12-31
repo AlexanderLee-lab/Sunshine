@@ -479,6 +479,8 @@ namespace {
     ) {
       width = config.width;
       height = config.height;
+      framerate = config.framerate;
+      session_codec = codec;
 
 #if defined(__arm64__) || defined(__aarch64__)
       constexpr bool arm64 = true;
@@ -536,6 +538,9 @@ namespace {
       }
 
       const auto rate = platf::vt::rate_control(codec, arm64, low_latency, config.width, config.height, config.framerate, bitrate_kbps);
+      current_bitrate_kbps = bitrate_kbps;
+      current_congested = false;
+      dynamic_rc_failures = 0;
       timescale = rate.timescale;
       tracker = std::make_unique<platf::vt::frame_tracker_t>(rate.max_frames_in_flight);
       if (timescale != config.framerate) {
@@ -721,19 +726,96 @@ namespace {
      * @brief Limit the encoded data to a number of bytes per second.
      *
      * @param bytes_per_second Maximum encoded bytes in any one-second window.
+     * @return True if VideoToolbox accepted the limit.
      */
-    void set_data_rate_limit(std::int64_t bytes_per_second) {
+    bool set_data_rate_limit(std::int64_t bytes_per_second) {
       constexpr std::int64_t one_second = 1;
       CFNumberRef bytes = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &bytes_per_second);
       CFNumberRef seconds = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &one_second);
       const void *values[] = {bytes, seconds};
       CFArrayRef limits = CFArrayCreate(kCFAllocatorDefault, values, 2, &kCFTypeArrayCallBacks);
-      set_property(kVTCompressionPropertyKey_DataRateLimits, limits, "DataRateLimits"sv);
+      const bool ok = set_property(kVTCompressionPropertyKey_DataRateLimits, limits, "DataRateLimits"sv);
       CFRelease(limits);
       CFRelease(seconds);
       CFRelease(bytes);
+      return ok;
     }
 
+    /**
+     * @brief Update VideoToolbox target bitrate and burst cap without rebuilding the session.
+     *
+     * Applies average bitrate before tightening limits on decrease, and widens limits before
+     * raising average bitrate on recovery. Forces boundary targets through the 5% hysteresis
+     * and allows up to two transient failures before tripping the per-session circuit breaker.
+     */
+  public:
+    void update_rate_control(int bitrate_kbps, bool congested, int base_bitrate_kbps = 0, int min_bitrate_kbps = 0) {
+      if (!session || dynamic_rc_failures >= 2 || bitrate_kbps <= 0) {
+        return;
+      }
+      const int clamped_kbps = config::video.max_bitrate > 0 ? std::min(bitrate_kbps, config::video.max_bitrate) : bitrate_kbps;
+      const bool mode_changed = (congested != current_congested);
+      const bool at_boundary = (base_bitrate_kbps > 0 && clamped_kbps == base_bitrate_kbps) ||
+                               (min_bitrate_kbps > 0 && clamped_kbps == min_bitrate_kbps);
+      const std::int64_t delta = std::abs(static_cast<std::int64_t>(clamped_kbps) - static_cast<std::int64_t>(current_bitrate_kbps));
+      const bool bitrate_changed = current_bitrate_kbps <= 0 ||
+                                   (at_boundary && clamped_kbps != current_bitrate_kbps) ||
+                                   (delta * 20 >= static_cast<std::int64_t>(current_bitrate_kbps));
+      if (!mode_changed && !bitrate_changed) {
+        return;
+      }
+
+#if defined(__arm64__) || defined(__aarch64__)
+      constexpr bool arm64 = true;
+#else
+      constexpr bool arm64 = false;
+#endif
+      const auto rate = platf::vt::rate_control(session_codec, arm64, low_latency, width, height, framerate, clamped_kbps);
+      // Under active congestion, tighten burst headroom from 1.5x down to ~1.25x to curb oversized IDR frames
+      // without aggressively starving the hardware encoder's sliding byte window.
+      const std::int64_t target_limit = (rate.data_rate_limit > 0 && congested)
+                                          ? std::max<std::int64_t>(rate.average_bit_rate / 8, rate.data_rate_limit * 5 / 6)
+                                          : rate.data_rate_limit;
+      const bool increasing = (clamped_kbps > current_bitrate_kbps) || (current_congested && !congested);
+
+      bool avg_ok = true;
+      bool limit_ok = true;
+      if (increasing) {
+        if (target_limit > 0) {
+          limit_ok = set_data_rate_limit(target_limit);
+        }
+        // Only raise AverageBitRate when the widened DataRateLimits succeeded (or is unused).
+        if (limit_ok) {
+          avg_ok = set_int64_property(kVTCompressionPropertyKey_AverageBitRate, rate.average_bit_rate, "AverageBitRate"sv);
+        } else {
+          ++dynamic_rc_failures;
+          BOOST_LOG(warning) << "VideoToolbox rejected widened DataRateLimits; skipping AverageBitRate increase (attempt "sv << dynamic_rc_failures << "/2)"sv;
+          return;
+        }
+      } else {
+        avg_ok = set_int64_property(kVTCompressionPropertyKey_AverageBitRate, rate.average_bit_rate, "AverageBitRate"sv);
+        if (avg_ok && target_limit > 0) {
+          limit_ok = set_data_rate_limit(target_limit);
+        }
+      }
+
+      if (!avg_ok) {
+        ++dynamic_rc_failures;
+        BOOST_LOG(warning) << "VideoToolbox rejected live AverageBitRate update (attempt "sv << dynamic_rc_failures << "/2)"sv;
+        return;
+      }
+      current_bitrate_kbps = clamped_kbps;
+      if (limit_ok) {
+        current_congested = congested;
+        dynamic_rc_failures = 0;
+        BOOST_LOG(debug) << "VideoToolbox live rate control updated: "sv << clamped_kbps << " kbps (congested="sv << (congested ? "true"sv : "false"sv) << ')';
+      } else {
+        ++dynamic_rc_failures;
+        BOOST_LOG(warning) << "VideoToolbox updated AverageBitRate but rejected DataRateLimits (attempt "sv << dynamic_rc_failures << "/2)"sv;
+      }
+    }
+
+  private:
     bool set_property(CFStringRef key, CFTypeRef value, std::string_view name) {
       const auto status = VTSessionSetProperty(session, key, value);
       if (status != noErr) {
@@ -827,9 +909,14 @@ namespace {
     CFStringRef session_primaries = nullptr;
     CFStringRef session_matrix = nullptr;
     VTCompressionSessionRef session = nullptr;
+    CMVideoCodecType session_codec = kCMVideoCodecType_HEVC;
     int width = 0;
     int height = 0;
+    int framerate = 60;
     bool low_latency = false;
+    int current_bitrate_kbps = 0;
+    bool current_congested = false;
+    int dynamic_rc_failures = 0;
     platf::vt::rate_control_key_t key {};
     int timescale = 60;  ///< Session frames per second; frame indices are stamped on this timeline.
     platf::vt::hdr_sei_fallback_t applied_hdr_sei {};  ///< HDR10 SEI payloads accepted by the session for IDR fallback.
@@ -936,6 +1023,12 @@ namespace {
         return false;
       }
       return session->encode(sample_buffer, pixel_buffer, converted_pixel_buffer, frame_index, force_idr, std::move(sink));
+    }
+
+    void update_rate_control(int bitrate_kbps, bool congested, int base_bitrate_kbps, int min_bitrate_kbps) override {
+      if (session) {
+        session->update_rate_control(bitrate_kbps, congested, base_bitrate_kbps, min_bitrate_kbps);
+      }
     }
 
   private:

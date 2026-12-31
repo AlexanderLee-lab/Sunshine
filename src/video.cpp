@@ -35,6 +35,7 @@ extern "C" {
 #include "logging.h"
 #include "nvenc/nvenc_encoder.h"
 #include "platform/common.h"
+#include "stream.h"
 #include "sync.h"
 #include "video.h"
 #include "video_capture_groups.h"
@@ -681,6 +682,12 @@ namespace video {
      */
     void invalidate_ref_frames(int64_t first_frame, int64_t last_frame) override {
       force_idr = true;
+    }
+
+    void update_rate_control(int bitrate_kbps, bool congested, int base_bitrate_kbps, int min_bitrate_kbps) override {
+      if (device) {
+        device->update_rate_control(bitrate_kbps, congested, base_bitrate_kbps, min_bitrate_kbps);
+      }
     }
 
     /**
@@ -2207,6 +2214,9 @@ namespace video {
       if (frame_nr != static_cast<int64_t>(encoded_frame.frame_index)) {
         BOOST_LOG(error) << "VideoToolbox frame index mismatch " << frame_nr << " " << encoded_frame.frame_index;
       }
+      if (encoded_frame.idr && channel_data) {
+        stream::session::on_idr_emitted(*channel_data);
+      }
 
       auto packet = std::make_unique<packet_raw_generic>(std::move(encoded_frame.data), encoded_frame.frame_index, encoded_frame.idr);
       packet->channel_data = channel_data;
@@ -2244,6 +2254,26 @@ namespace video {
     return -1;
   }
 
+  std::optional<avcodec_open_attempt_t> avcodec_open_attempt(const encoder_t::codec_t &video_format, const config_t &config, int attempt) {
+    const bool nvenc_intra_refresh = config.enableIntraRefresh == 1 && (video_format.name == "h264_nvenc"sv || video_format.name == "hevc_nvenc"sv);
+    const int default_retries = video_format.fallback_options.empty() ? 0 : 1;
+    const int last_attempt = nvenc_intra_refresh ? 2 : default_retries;
+    if (attempt < 0 || attempt > last_attempt) {
+      return std::nullopt;
+    }
+
+    avcodec_open_attempt_t result {};
+    result.fallback_options = attempt > 0;
+
+    // Try single-slice refresh, then regular refresh, then the original infinite GOP.
+    if (nvenc_intra_refresh && attempt < last_attempt) {
+      result.intra_refresh_period = NVENC_AVCODEC_INTRA_REFRESH_PERIOD;
+      result.single_slice_intra_refresh = attempt == 0;
+    }
+
+    return result;
+  }
+
   /**
    * @brief Create an AVCodec encode session.
    *
@@ -2252,6 +2282,11 @@ namespace video {
    * encoder. Requests for 3, 4, and 5 slices produce 2×1, 2×2, and 4×2 tiles, respectively, in rows × columns order.
    * If codec initialization fails, the session retries once with both tile options set to -1 to restore the
    * encoder's automatic layout.
+   *
+   * When the client requests intra-refresh, `h264_nvenc` and `hevc_nvenc` are opened with up to three attempts,
+   * as planned by avcodec_open_attempt(): single-slice intra-refresh with a 300 frame period, then regular
+   * intra-refresh with the same period for devices without single-slice support, then the original infinite GOP
+   * with neither option for devices without intra-refresh.
    *
    * @param disp Display being encoded.
    * @param encoder Selected encoder.
@@ -2317,13 +2352,16 @@ namespace video {
       sw_fmt = AV_PIX_FMT_YUV420P;
     }
 
-    // Allow up to 1 retry to apply the set of fallback options.
-    //
-    // Note: If we later end up needing multiple sets of
-    // fallback options, we may need to allow more retries
-    // to try applying each set.
+    // Each failed open moves on to the next attempt planned by avcodec_open_attempt(),
+    // until it reports that there is nothing left to try.
     avcodec_ctx_t ctx;
-    for (int retries = 0; retries < 2; retries++) {
+    for (int retries = 0;; retries++) {
+      const auto attempt = avcodec_open_attempt(video_format, config, retries);
+      if (!attempt) {
+        BOOST_LOG(error) << "Could not open codec ["sv << video_format.name << ']';
+        return nullptr;
+      }
+
       ctx.reset(avcodec_alloc_context3(codec));
       ctx->width = config.width;
       ctx->height = config.height;
@@ -2521,9 +2559,21 @@ namespace video {
           handle_option(option);
         }
       }
-      if (retries > 0) {
+      if (attempt->fallback_options) {
         for (auto &option : video_format.fallback_options) {
           handle_option(option);
+        }
+      }
+
+      // Honor the client's opt-in intra-refresh request on the avcodec NVENC path, as the native
+      // NVENC encoder (nvenc_base.cpp) does. Without it, clients that rely on intra-refresh
+      // (e.g. moonlight-xbox) accumulate artifacts. FFmpeg uses gop_size as the intra-refresh
+      // period and keeps the real GOP infinite.
+      if (attempt->intra_refresh_period.has_value()) {
+        ctx->gop_size = *attempt->intra_refresh_period;
+        av_dict_set_int(&options, "intra-refresh", 1, 0);
+        if (attempt->single_slice_intra_refresh) {
+          av_dict_set_int(&options, "single-slice-intra-refresh", 1, 0);
         }
       }
 
@@ -2572,7 +2622,7 @@ namespace video {
       if (status) {
         std::array<char, AV_ERROR_MAX_STRING_SIZE> err_str {0};
 
-        if (!video_format.fallback_options.empty() && retries == 0) {
+        if (avcodec_open_attempt(video_format, config, retries + 1)) {
           BOOST_LOG(info)
             << "Retrying with fallback configuration options for ["sv << video_format.name << "] after error: "sv
             << av_make_error_string(err_str.data(), AV_ERROR_MAX_STRING_SIZE, status);
@@ -2589,6 +2639,12 @@ namespace video {
       }
 
       // Successfully opened the codec
+      if (attempt->intra_refresh_period.has_value()) {
+        BOOST_LOG(info)
+          << "NVENC: client requested intra-refresh; enabled "sv
+          << (attempt->single_slice_intra_refresh ? "single-slice"sv : "multi-slice"sv)
+          << " refresh with a "sv << *attempt->intra_refresh_period << " frame period"sv;
+      }
       break;
     }
 
@@ -2761,6 +2817,19 @@ namespace video {
     if (!session) {
       return;
     }
+    if (channel_data) {
+      // Preserve active adaptive pullback across encoder reinit (e.g. display/resolution change or VT recovery).
+      stream::session::on_encoder_reinit(*channel_data);
+      const auto initial_rc = stream::session::current_rate_target(*channel_data);
+      if (initial_rc.bitrate_kbps > 0) {
+        session->update_rate_control(
+          initial_rc.bitrate_kbps,
+          initial_rc.congested,
+          initial_rc.base_bitrate_kbps,
+          initial_rc.min_bitrate_kbps
+        );
+      }
+    }
 
     // As a workaround for NVENC hangs and to generally speed up encoder reinit,
     // we will complete the encoder teardown in a separate thread if supported.
@@ -2788,6 +2857,7 @@ namespace video {
     auto packets = mail::man->queue<packet_t>(mail::video_packets);
     auto idr_events = mail->event<bool>(mail::idr);
     auto invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
+    auto rate_control_events = mail->event<rate_control_target_t>(mail::rate_control);
 
     {
       // Load a dummy image into the AVFrame to ensure we have something to encode
@@ -2803,15 +2873,21 @@ namespace video {
     while (true) {
       bool requested_idr_frame = false;
 
-      while (invalidate_ref_frames_events->peek()) {
-        if (auto frames = invalidate_ref_frames_events->pop(0ms)) {
-          session->invalidate_ref_frames(frames->first, frames->second);
-        }
+      while (auto frames = invalidate_ref_frames_events->try_pop()) {
+        session->invalidate_ref_frames(frames->first, frames->second);
       }
 
-      if (idr_events->peek()) {
+      if (idr_events->try_pop()) {
         requested_idr_frame = true;
-        idr_events->pop();
+      }
+
+      if (auto target = rate_control_events->try_pop()) {
+        session->update_rate_control(
+          target->bitrate_kbps,
+          target->congested,
+          target->base_bitrate_kbps,
+          target->min_bitrate_kbps
+        );
       }
 
       if (requested_idr_frame) {
@@ -3116,9 +3192,8 @@ namespace video {
             continue;
           }
 
-          if (ctx->idr_events->peek()) {
+          if (ctx->idr_events->try_pop()) {
             pos->session->request_idr_frame();
-            ctx->idr_events->pop();
           }
 
           if (frame_captured && pos->session->convert(*captured_image)) {

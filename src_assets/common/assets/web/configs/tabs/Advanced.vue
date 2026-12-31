@@ -21,6 +21,41 @@ const config = ref(props.config)
       <div class="form-text">{{ $t('config.fec_percentage_desc') }}</div>
     </div>
 
+    <!-- Adaptive Anti-Jitter Streaming -->
+    <div class="mb-3">
+      <label for="adaptive_streaming" class="form-label">{{ $t('config.adaptive_streaming') }}</label>
+      <select id="adaptive_streaming" class="form-select" v-model="config.adaptive_streaming">
+        <option value="disabled">disabled</option>
+        <option value="balanced">balanced</option>
+        <option value="weak_net">weak_net</option>
+      </select>
+      <div class="form-text">{{ $t('config.adaptive_streaming_desc') }}</div>
+    </div>
+
+    <div class="mb-3">
+      <label for="adaptive_min_bitrate" class="form-label">{{ $t('config.adaptive_min_bitrate') }}</label>
+      <input type="number" class="form-control" id="adaptive_min_bitrate" placeholder="4000" min="500" max="100000" v-model="config.adaptive_min_bitrate" />
+      <div class="form-text">{{ $t('config.adaptive_min_bitrate_desc') }}</div>
+    </div>
+
+    <div class="mb-3">
+      <label for="adaptive_fec_min" class="form-label">{{ $t('config.adaptive_fec_min') }}</label>
+      <input type="number" class="form-control" id="adaptive_fec_min" placeholder="10" min="0" max="100" v-model="config.adaptive_fec_min" />
+      <div class="form-text">{{ $t('config.adaptive_fec_min_desc') }}</div>
+    </div>
+
+    <div class="mb-3">
+      <label for="adaptive_fec_max" class="form-label">{{ $t('config.adaptive_fec_max') }}</label>
+      <input type="number" class="form-control" id="adaptive_fec_max" placeholder="35" min="0" max="100" v-model="config.adaptive_fec_max" />
+      <div class="form-text">{{ $t('config.adaptive_fec_max_desc') }}</div>
+    </div>
+
+    <div class="mb-3">
+      <label for="adaptive_idr_cooldown_ms" class="form-label">{{ $t('config.adaptive_idr_cooldown_ms') }}</label>
+      <input type="number" class="form-control" id="adaptive_idr_cooldown_ms" placeholder="250" min="0" max="1000" v-model="config.adaptive_idr_cooldown_ms" />
+      <div class="form-text">{{ $t('config.adaptive_idr_cooldown_ms_desc') }}</div>
+    </div>
+
     <!-- Quantization Parameter -->
     <div class="mb-3">
       <label for="qp" class="form-label">{{ $t('config.qp') }}</label>

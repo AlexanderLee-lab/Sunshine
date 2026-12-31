@@ -10,8 +10,6 @@ if(NOT DEFINED CMAKE_CUDA_STANDARD)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 endif()
 
-enable_testing()
-
 # Add GoogleTest directory to the project
 set(GTEST_SOURCE_DIR "${CMAKE_SOURCE_DIR}/third-party/lizardbyte-common/third-party/googletest")
 set(INSTALL_GTEST OFF)
@@ -207,6 +205,21 @@ target_include_directories(${PROJECT_NAME} BEFORE PRIVATE "${CMAKE_SOURCE_DIR}")
 if(APPLE)
     add_dependencies(${PROJECT_NAME} sunshine-display-mode)
     list(APPEND TEST_DEFINITIONS SUNSHINE_TEST_HEADLESS_TOOL="$<TARGET_FILE:sunshine-display-mode>")
+endif()
+
+# Keep the suite in one process by default so CI collects one GoogleTest report
+# and starts the display and shared test environment only once.
+option(SUNSHINE_DISCOVER_TESTS "Register individual GoogleTest cases with CTest" OFF)
+if(SUNSHINE_DISCOVER_TESTS)
+    include(GoogleTest)
+    gtest_discover_tests(${PROJECT_NAME}
+            DISCOVERY_MODE PRE_TEST
+            NO_PRETTY_TYPES
+            NO_PRETTY_VALUES
+            PROPERTIES RUN_SERIAL TRUE)
+else()
+    add_test(NAME ${PROJECT_NAME}
+            COMMAND ${PROJECT_NAME} --gtest_color=yes --gtest_output=xml:test_results.xml)
 endif()
 
 # Copy integration-test fixtures to the build directory.

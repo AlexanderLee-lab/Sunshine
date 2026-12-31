@@ -52,7 +52,9 @@ namespace config {
    * @brief Configuration keys whose values must be hidden in logs.
    */
   inline constexpr std::array redacted_config = {
-    "csrf_allowed_origins"
+    "csrf_allowed_origins",
+    "update_check_command",
+    "update_command"
   };
 
   /**
@@ -271,6 +273,13 @@ namespace config {
 
     int fec_percentage;  ///< Percentage of forward-error-correction packets to add to the stream (0-100); 0 disables FEC.
 
+    // Host-side adaptive weak-network anti-jitter control
+    int adaptive_streaming;  ///< Adaptive mode: 0=disabled, 1=balanced, 2=weak_net.
+    int adaptive_min_bitrate;  ///< Floor in kbps for adaptive bitrate pullback.
+    int adaptive_fec_min;  ///< Lower FEC percentage bound during sustained steady streaming.
+    int adaptive_fec_max;  ///< Upper FEC percentage bound during burst loss or jitter.
+    int adaptive_idr_cooldown_ms;  ///< Minimum ms between consecutive IDR frames while congested.
+
     // Video encryption settings for LAN and WAN streams
     int lan_encryption_mode;  ///< Video encryption policy for LAN clients.
     int wan_encryption_mode;  ///< Video encryption policy for WAN clients.
@@ -401,12 +410,37 @@ namespace config {
 
     cmd_t cmd;  ///< Command line used to launch the application.
 
-    std::uint16_t port;  ///< TCP port used by Sunshine services.
+    std::uint16_t port;  ///< GameStream HTTP port entered in both Sunshine and Moonlight.
+    std::string port_profile;  ///< Port layout for GameStream listeners and client negotiation.
     std::string address_family;  ///< Address family requested for listening sockets.
     std::string bind_address;  ///< Local address Sunshine should bind to.
 
     std::string log_file;  ///< Path to the configured log file.
     bool notify_pre_releases;  ///< Notify users about pre-release updates.
+
+    /**
+     * @brief Package selection and actions for manual and scheduled update checks.
+     */
+    struct updates_t {
+      /**
+       * @brief Load the package defaults before applying user settings.
+       */
+      updates_t();
+
+      /**
+       * @brief Select the action for a newly available update.
+       * @return Explicit override or matching package action, empty when disabled or unavailable.
+       */
+      [[nodiscard]] std::string enabled_command() const;
+
+      std::string source;  ///< Feed used to decide when an update is available.
+      std::string check_command;  ///< Local version probe for the custom feed.
+      int interval = 0;  ///< Hours between background checks, or zero for manual checks only.
+      bool command_enabled = false;  ///< Allow a tray or scheduled check to run an update action.
+      std::string command;  ///< Explicit action overriding the package default.
+    };
+
+    updates_t updates;  ///< Package update settings.
     bool system_tray;  ///< Enable the system tray integration.
     std::vector<prep_cmd_t> prep_cmds;  ///< Preparation commands executed around application launch.
 

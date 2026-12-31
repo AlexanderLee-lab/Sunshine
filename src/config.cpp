@@ -5,6 +5,7 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <charconv>
 #include <cstdint>
 #include <filesystem>
@@ -24,12 +25,15 @@
 
 // local includes
 #include "config.h"
+#include "confighttp.h"
 #include "entry_handler.h"
 #include "file_handler.h"
 #include "logging.h"
+#include "network.h"
 #include "nvhttp.h"
 #include "platform/common.h"
 #include "rtsp.h"
+#include "sunshine/update_defaults.h"
 #include "utility.h"
 
 #ifdef _WIN32
@@ -820,6 +824,12 @@ namespace config {
 
     20,  // fecPercentage
 
+    0,  // adaptive_streaming (0=disabled, 1=balanced, 2=weak_net)
+    4000,  // adaptive_min_bitrate
+    10,  // adaptive_fec_min
+    35,  // adaptive_fec_max
+    250,  // adaptive_idr_cooldown_ms
+
     ENCRYPTION_MODE_NEVER,  // lan_encryption_mode
     ENCRYPTION_MODE_OPPORTUNISTIC,  // wan_encryption_mode
     0,  // packetsize
@@ -870,6 +880,23 @@ namespace config {
     true,  // clipboard file transfer enabled
   };
 
+  sunshine_t::updates_t::updates_t():
+      source(update_defaults::source),
+      check_command(update_defaults::check_command) {
+  }
+
+  std::string sunshine_t::updates_t::enabled_command() const {
+    if (!command_enabled) {
+      return {};
+    }
+    if (!command.empty()) {
+      return command;
+    }
+    return source == update_defaults::source ? update_defaults::command : std::string {};
+  }
+
+  constexpr int DEFAULT_PORT = 47989;  ///< Default Port setting before applying the port profile.
+
   /**
    * @brief Default top-level Sunshine configuration values used before file and CLI overrides.
    */
@@ -883,11 +910,13 @@ namespace config {
     {},  // Password Salt
     platf::appdata().string() + "/sunshine.conf",  // config file
     {},  // cmd args
-    47989,  // Base port number
+    DEFAULT_PORT,  // Base port number
+    "standard",  // Port profile
     "ipv4",  // Address family
     {},  // Bind address
     platf::appdata().string() + "/sunshine.log",  // log file
     false,  // notify_pre_releases
+    {},  // updates
     true,  // system_tray
     {},  // prep commands
     {},  // csrf_allowed_origins
@@ -1309,12 +1338,12 @@ namespace config {
   }
 
   /**
-   * @brief Convert common textual boolean forms to a boolean value.
+   * @brief Accept only a complete affirmative word or the single digit 1, ignoring case.
    *
    * @param boolean Configuration string to classify as enabled or disabled.
    * @return True when the tested parser condition is met.
    */
-  bool to_bool(std::string &boolean) {
+  bool is_explicitly_enabled(std::string &boolean) {
     std::transform(std::begin(boolean), std::end(boolean), std::begin(boolean), [](unsigned char ch) {
       return (char) std::tolower(ch);
     });
@@ -1324,7 +1353,7 @@ namespace config {
            boolean == "enable"sv ||
            boolean == "enabled"sv ||
            boolean == "on"sv ||
-           (std::find(std::begin(boolean), std::end(boolean), '1') != std::end(boolean));
+           boolean == "1"sv;
   }
 
   /**
@@ -1342,7 +1371,8 @@ namespace config {
       return;
     }
 
-    destination = to_bool(tmp);
+    // Preserve the legacy numeric shorthand for existing settings.
+    destination = tmp.contains('1') || is_explicitly_enabled(tmp);
   }
 
   /**
@@ -1701,6 +1731,24 @@ namespace config {
   }
 
   /**
+   * @brief Keep every listener in range when the HTTP port or port profile changes.
+   *
+   * @param vars Parsed configuration entries for the port and profile.
+   */
+  void apply_port_config(config_map_t &vars) {
+    int port = sunshine.port;
+    string_restricted_f(vars, "port_profile", sunshine.port_profile, {"standard"sv, "compact"sv});
+    const bool compact = sunshine.port_profile == "compact"sv;
+    const int min_port = 1024 - (compact ? net::COMPACT_VIDEO_OFFSET : nvhttp::PORT_HTTPS);
+    const int max_port = 65535 - (compact ? confighttp::PORT_HTTPS : rtsp_stream::RTSP_SETUP_PORT);
+    if (port < min_port || port > max_port) {
+      port = DEFAULT_PORT;
+    }
+    int_between_f(vars, "port"s, port, {min_port, max_port});
+    sunshine.port = static_cast<std::uint16_t>(port);
+  }
+
+  /**
    * @brief Apply parsed configuration entries to the global runtime configuration.
    *
    * @param vars Parsed configuration entries; consumed keys are erased.
@@ -1928,6 +1976,24 @@ namespace config {
 #endif
 
     int_between_f(vars, "fec_percentage", stream.fec_percentage, {0, 100});
+    int_f(vars, "adaptive_streaming", stream.adaptive_streaming, [](const std::string_view &val) {
+      std::string lower;
+      lower.reserve(val.size());
+      for (unsigned char ch : val) {
+        lower.push_back(static_cast<char>(std::tolower(ch)));
+      }
+      if (lower == "balanced"sv || lower == "1"sv || lower == "auto"sv) {
+        return 1;
+      }
+      if (lower == "weak_net"sv || lower == "weak"sv || lower == "2"sv) {
+        return 2;
+      }
+      return 0;
+    });
+    int_between_f(vars, "adaptive_min_bitrate", stream.adaptive_min_bitrate, {500, 100000});
+    int_between_f(vars, "adaptive_fec_min", stream.adaptive_fec_min, {0, 100});
+    int_between_f(vars, "adaptive_fec_max", stream.adaptive_fec_max, {0, 100});
+    int_between_f(vars, "adaptive_idr_cooldown_ms", stream.adaptive_idr_cooldown_ms, {0, 1000});
 
     map_int_int_f(vars, "keybindings"s, input.keybindings);
 
@@ -1988,16 +2054,23 @@ namespace config {
     bool_f(vars, "native_pen_touch", input.native_pen_touch);
     bool_f(vars, "clipboard_sync", input.clipboard_sync);
 
-    bool_f(vars, "notify_pre_releases", sunshine.notify_pre_releases);
+    // Both flags can affect which release gets installed. Keep legacy numeric shorthand out of update decisions.
+    const auto update_flag = [](std::string &value) {
+      value.erase(value.find_last_not_of(" \t") + 1);
+      return is_explicitly_enabled(value);
+    };
+    generic_f(vars, "notify_pre_releases", sunshine.notify_pre_releases, update_flag);
+    string_f(vars, "update_source", sunshine.updates.source);
+    string_f(vars, "update_check_command", sunshine.updates.check_command);
+    int_between_f(vars, "update_check_interval", sunshine.updates.interval, {0, 8760});
+    generic_f(vars, "update_command_enabled", sunshine.updates.command_enabled, update_flag);
+    string_f(vars, "update_command", sunshine.updates.command);
     bool_f(vars, "system_tray", sunshine.system_tray);
 
-    int port = sunshine.port;
-    int_between_f(vars, "port"s, port, {1024 + nvhttp::PORT_HTTPS, 65535 - rtsp_stream::RTSP_SETUP_PORT});
-    sunshine.port = (std::uint16_t) port;
+    apply_port_config(vars);
 
-    // Now that we have the port, add web UI port-specific origins to CSRF allowed list
-    // Web UI runs on port + 1 (PORT_HTTPS offset is 1 for confighttp)
-    const unsigned short web_ui_port = sunshine.port + 1;
+    // Allow the Web UI origins on the actual listener port.
+    const auto web_ui_port = net::map_port(confighttp::PORT_HTTPS);
     sunshine.csrf_allowed_origins.push_back(std::format("https://localhost:{}", web_ui_port));
     sunshine.csrf_allowed_origins.push_back(std::format("https://127.0.0.1:{}", web_ui_port));
     sunshine.csrf_allowed_origins.push_back(std::format("https://[::1]:{}", web_ui_port));

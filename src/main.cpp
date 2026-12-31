@@ -48,6 +48,7 @@
 #include "rtsp.h"
 #include "stream.h"
 #include "system_tray.h"
+#include "updates.h"
 #include "upnp.h"
 #include "video.h"
 
@@ -597,7 +598,9 @@ int main(int argc, char *argv[]) {
     });
   }
 
+  auto update_worker = updates::start(tray_is_enabled && config::sunshine.system_tray ? &system_tray::show_update_result : nullptr);
   mainThreadLoop(shutdown_event);
+  update_worker.request_stop();
 
 #ifdef __APPLE__
   file_clipboard_thread.request_stop();
@@ -617,6 +620,9 @@ int main(int argc, char *argv[]) {
   }
 #endif
 
+  if (update_worker.joinable()) {
+    update_worker.join();
+  }
   httpThread.join();
   configThread.join();
   rtspThread.join();

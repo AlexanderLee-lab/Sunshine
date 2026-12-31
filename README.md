@@ -13,7 +13,7 @@
   </p>
 </div>
 
-**v2026.12.19-macos** · Apple Silicon · macOS 27.0+ · [Release notes / 更新说明](https://github.com/AlexanderLee-lab/Sunshine/releases/tag/v2026.12.19-macos)
+**v2026.12.31-macos** · Apple Silicon · macOS 27.0+ · [Release notes / 更新说明](https://github.com/AlexanderLee-lab/Sunshine/releases/tag/v2026.12.31-macos)
 
 > **About this Fork / 关于本分支**
 >

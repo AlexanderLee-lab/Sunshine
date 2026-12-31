@@ -103,6 +103,18 @@ namespace stream {
      * @return PEM certificate associated with the session's client.
      */
     const std::string &client_cert(session_t &session);
+    /**
+     * @brief Return the current adaptive rate-control target for encoder startup or reinit.
+     */
+    video::rate_control_target_t current_rate_target(session_t &session);
+    /**
+     * @brief Notify the adaptive controller that the encoder session was reinitialized.
+     */
+    void on_encoder_reinit(session_t &session);
+    /**
+     * @brief Confirm that an IDR frame was submitted/emitted for the session.
+     */
+    void on_idr_emitted(session_t &session);
   }  // namespace session
 
   /**

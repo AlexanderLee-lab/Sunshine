@@ -6,6 +6,7 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <future>
@@ -33,6 +34,7 @@
 #include "logging.h"
 #include "network.h"
 #include "platform/common.h"
+#include "stream_adaptive.h"
 #include "printer_bridge.h"
 #include "process.h"
 #include "stream.h"
@@ -538,9 +540,14 @@ namespace stream {
 
       safe::mail_raw_t::event_t<bool> idr_events;  ///< Event requesting an instantaneous decoder refresh frame.
       safe::mail_raw_t::event_t<std::pair<int64_t, int64_t>> invalidate_ref_frames_events;  ///< Event carrying the reference-frame range to invalidate.
+      safe::mail_raw_t::event_t<video::rate_control_target_t> rate_control_events;  ///< Event pushing live adaptive bitrate targets to the encoder.
+      std::chrono::steady_clock::time_point ratecontrol_next_frame_start {};  ///< Per-session packet pacing deadline.
 
       std::unique_ptr<platf::deinit_t> qos;  ///< Lifetime guard for video-socket QoS configuration.
     } video;  ///< Video worker thread state for the active stream.
+
+    std::shared_ptr<adaptive_controller_t> adaptive;  ///< Per-session adaptive bitrate, FEC, and IDR-pacing controller.
+    std::uint64_t last_pushed_rate_version = 1;  ///< Last adaptive rate version pushed to `rate_control_events`.
 
     struct {
       crypto::cipher::cbc_t cipher;  ///< AES-CBC cipher used for audio-packet encryption.
@@ -1396,11 +1403,19 @@ namespace stream {
     });
 
     server->map(packetTypes[IDX_LOSS_STATS], [&](session_t *session, const std::string_view &payload) {
-      auto stats = (int32_t *) payload.data();
+      if (payload.size() < sizeof(int32_t) * 4) {
+        BOOST_LOG(debug) << "Ignoring truncated IDX_LOSS_STATS payload ("sv << payload.size() << " bytes)"sv;
+        return;
+      }
+      int32_t stats[4] {};
+      std::memcpy(stats, payload.data(), sizeof(stats));
       auto count = stats[0];
       std::chrono::milliseconds t {stats[1]};
-
       auto lastGoodFrame = stats[3];
+
+      if (session->adaptive) {
+        session->adaptive->on_loss_stats(count, stats[1], lastGoodFrame, std::chrono::steady_clock::now());
+      }
 
       BOOST_LOG(verbose)
         << "type [IDX_LOSS_STATS]"sv << std::endl
@@ -1411,16 +1426,65 @@ namespace stream {
         << "---end stats---";
     });
 
+    // Native Moonlight inbound frame FEC status (0x5502, big-endian, 21 bytes payload).
+    // Shares numeric ID with outbound RGB LED message, but direction is strictly client->host.
+    server->map(0x5502, [&](session_t *session, const std::string_view &payload) {
+      if (payload.size() < 21 || !session->adaptive) {
+        return;
+      }
+      const auto *b = reinterpret_cast<const std::uint8_t *>(payload.data());
+      auto read_be16 = [b](std::size_t off) -> std::uint16_t {
+        return static_cast<std::uint16_t>((static_cast<std::uint16_t>(b[off]) << 8) | b[off + 1]);
+      };
+      const std::uint32_t frame_index =
+        (static_cast<std::uint32_t>(b[0]) << 24) |
+        (static_cast<std::uint32_t>(b[1]) << 16) |
+        (static_cast<std::uint32_t>(b[2]) << 8) |
+        static_cast<std::uint32_t>(b[3]);
+      const std::uint16_t missing_packets = read_be16(8);
+      const std::uint16_t total_data = read_be16(10);
+      const std::uint16_t received_data = read_be16(14);
+      const std::uint16_t received_parity = read_be16(16);
+      const std::uint8_t block_index = b[19];
+
+      session->adaptive->on_frame_fec_status(
+        frame_index,
+        block_index,
+        total_data,
+        received_data,
+        received_parity,
+        missing_packets,
+        std::chrono::steady_clock::now()
+      );
+    });
+
     server->map(packetTypes[IDX_REQUEST_IDR_FRAME], [&](session_t *session, const std::string_view &payload) {
       BOOST_LOG(debug) << "type [IDX_REQUEST_IDR_FRAME]"sv;
 
-      session->video.idr_events->raise(true);
+      if (!session->adaptive || session->adaptive->on_idr_request(std::chrono::steady_clock::now())) {
+        session->video.idr_events->raise(true);
+      }
     });
 
     server->map(packetTypes[IDX_INVALIDATE_REF_FRAMES], [&](session_t *session, const std::string_view &payload) {
-      auto frames = (std::int64_t *) payload.data();
+      if (payload.size() < sizeof(std::int64_t) * 2) {
+        BOOST_LOG(debug) << "Ignoring truncated IDX_INVALIDATE_REF_FRAMES payload ("sv << payload.size() << " bytes)"sv;
+        return;
+      }
+      std::int64_t frames[2] {};
+      std::memcpy(frames, payload.data(), sizeof(frames));
       auto firstFrame = frames[0];
       auto lastFrame = frames[1];
+
+#ifdef __APPLE__
+      // VideoToolbox falls back to IDR on invalidate_ref_frames, so route through the same cooldown gate.
+      constexpr bool rfi_fallback_to_idr = true;
+#else
+      constexpr bool rfi_fallback_to_idr = false;
+#endif
+      if (session->adaptive && !session->adaptive->on_invalidate_ref_frames(std::chrono::steady_clock::now(), rfi_fallback_to_idr)) {
+        return;
+      }
 
       BOOST_LOG(debug)
         << "type [IDX_INVALIDATE_REF_FRAMES]"sv << std::endl
@@ -1453,7 +1517,7 @@ namespace stream {
         std::copy(payload.end() - 16, payload.end(), std::begin(iv));
       }
 
-      input::passthrough(session->input, std::move(plaintext));
+      input::passthrough(session->input, std::move(plaintext), session->mail);
     });
 
     server->map(packetTypes[IDX_ENCRYPTED], [server](session_t *session, const std::string_view &payload) {
@@ -1516,7 +1580,7 @@ namespace stream {
       // IDX_INPUT_DATA callback will attempt to decrypt unencrypted data, therefore we need pass it directly
       if (type == packetTypes[IDX_INPUT_DATA]) {
         plaintext.erase(std::begin(plaintext), std::begin(plaintext) + 4);
-        input::passthrough(session->input, std::move(plaintext));
+        input::passthrough(session->input, std::move(plaintext), session->mail);
       } else {
         server->call(type, session, next_payload, true);
       }
@@ -1533,6 +1597,7 @@ namespace stream {
     auto broadcast_shutdown_event = mail::man->event<bool>(mail::broadcast_shutdown);
     while (!shutdown_event->peek() && !broadcast_shutdown_event->peek()) {
       bool has_session_awaiting_peer = false;
+      std::chrono::milliseconds next_iterate_timeout = 150ms;
 
       {
         auto lg = server->_sessions.lock();
@@ -1588,6 +1653,53 @@ namespace stream {
 
               send_hdr_mode(session, std::move(hdr_info));
             }
+
+            if (session->adaptive && session->adaptive->enabled() && session->control.peer) {
+              session->adaptive->on_rtt_sample(
+                session->control.peer->roundTripTime,
+                session->control.peer->roundTripTimeVariance,
+                session->control.peer->packetLoss,
+                session->control.peer->packetLossEpoch,
+                now
+              );
+              session->adaptive->tick(now);
+              if (session->adaptive->consume_deferred_idr(now)) {
+                session->video.idr_events->raise(true);
+              }
+              const auto rate_target = session->adaptive->current_rate_target();
+              if (rate_target.version != session->last_pushed_rate_version) {
+                session->last_pushed_rate_version = rate_target.version;
+                if (session->video.rate_control_events) {
+                  session->video.rate_control_events->raise(video::rate_control_target_t {
+                    .bitrate_kbps = rate_target.bitrate_kbps,
+                    .base_bitrate_kbps = rate_target.base_bitrate_kbps,
+                    .min_bitrate_kbps = rate_target.min_bitrate_kbps,
+                    .congested = rate_target.congested,
+                  });
+                }
+              }
+              adaptive_snapshot_t snap;
+              if (session->adaptive->consume_change_log(snap, now)) {
+                const auto state_name = snap.state == adaptive_state_e::congested
+                                          ? "congested"sv
+                                          : (snap.state == adaptive_state_e::jitter ? "jitter"sv : "steady"sv);
+                BOOST_LOG(info) << "[adaptive] state="sv << state_name
+                                << " bitrate="sv << snap.target_bitrate_kbps << "kbps"sv
+                                << " fec="sv << snap.target_fec_pct << '%'
+                                << " idr_2s="sv << snap.idr_events_in_window
+                                << " inv_2s="sv << snap.invalidate_events_in_window
+                                << " fec_rec_2s="sv << snap.fec_recovered_in_window
+                                << " fec_unrec_2s="sv << snap.fec_unrecoverable_in_window
+                                << " loss_2s="sv << snap.loss_count_in_window
+                                << " rtt="sv << snap.rtt_ms << "ms"sv
+                                << " var="sv << snap.rtt_var_ms << "ms"sv
+                                << " suppressed_idr="sv << snap.suppressed_idr_count
+                                << " flushed_idr="sv << snap.deferred_idr_flushed_count;
+              }
+              if (auto delay = session->adaptive->next_deferred_idr_delay(now)) {
+                next_iterate_timeout = std::min(next_iterate_timeout, std::clamp(*delay, 5ms, 150ms));
+              }
+            }
           }
 
           ++pos;
@@ -1600,7 +1712,7 @@ namespace stream {
         break;
       }
 
-      server->iterate(150ms);
+      server->iterate(next_iterate_timeout);
     }
 
     // Let all remaining connections know the server is shutting down
@@ -1875,8 +1987,6 @@ namespace stream {
       return;
     }
 
-    auto ratecontrol_next_frame_start = std::chrono::steady_clock::now();
-
     while (auto packet = packets->pop()) {
       if (shutdown_event->peek()) {
         break;
@@ -1927,7 +2037,7 @@ namespace stream {
         frame_header.frame_processing_latency = 0;
       }
 
-      auto fecPercentage = config::stream.fec_percentage;
+      auto fecPercentage = session->adaptive ? session->adaptive->target_fec_pct() : config::stream.fec_percentage;
 
       // Insert space for packet headers
       auto blocksize = session->config.packetsize + MAX_RTP_HEADER_SIZE;
@@ -1945,12 +2055,27 @@ namespace stream {
       auto max_data_per_fec_block = max_data_shards_per_fec_block * blocksize;
       auto fec_blocks_needed = (payload.size() + (max_data_per_fec_block - 1)) / max_data_per_fec_block;
 
-      // If the number of FEC blocks needed exceeds the protocol limit, turn off FEC for this frame.
-      // For normal FEC percentages, this should only happen for enormous frames (over 800 packets at 20%).
+      // If the number of FEC blocks needed exceeds the protocol limit, step FEC down to the highest
+      // percentage that still fits in MAX_FEC_BLOCKS instead of dropping straight to zero.
       if (fec_blocks_needed > MAX_FEC_BLOCKS) {
-        BOOST_LOG(warning) << "Skipping FEC for abnormally large encoded frame (needed "sv << fec_blocks_needed << " FEC blocks)"sv;
-        fecPercentage = 0;
-        fec_blocks_needed = MAX_FEC_BLOCKS;
+        const auto total_data_packets = (payload.size() + (blocksize - 1)) / blocksize;
+        int reduced_fec = 0;
+        for (int candidate = fecPercentage - 1; candidate >= 1; --candidate) {
+          const auto cap_per_block = static_cast<std::size_t>(fec::max_data_shards(candidate));
+          if (cap_per_block * MAX_FEC_BLOCKS >= total_data_packets) {
+            reduced_fec = candidate;
+            break;
+          }
+        }
+        if (reduced_fec > 0) {
+          BOOST_LOG(debug) << "Reducing FEC for large frame from "sv << fecPercentage << "% to "sv << reduced_fec << "% to fit in "sv << MAX_FEC_BLOCKS << " blocks"sv;
+        } else {
+          BOOST_LOG(warning) << "Skipping FEC for abnormally large encoded frame (needed "sv << fec_blocks_needed << " FEC blocks)"sv;
+        }
+        fecPercentage = reduced_fec;
+        max_data_shards_per_fec_block = fec::max_data_shards(fecPercentage);
+        max_data_per_fec_block = max_data_shards_per_fec_block * blocksize;
+        fec_blocks_needed = std::min<std::size_t>(MAX_FEC_BLOCKS, (payload.size() + (max_data_per_fec_block - 1)) / max_data_per_fec_block);
       }
 
       std::array<std::string_view, MAX_FEC_BLOCKS> fec_blocks;
@@ -1981,8 +2106,20 @@ namespace stream {
       }
 
       try {
-        // Use around 80% of 1Gbps          1Gbps            percent    ms     packet      byte
+        // Use around 80% of 1Gbps by default; when adaptive streaming is enabled, pace closer to
+        // the session's actual bandwidth + FEC budget so large frames do not slam wireless queues.
         size_t ratecontrol_packets_in_1ms = std::giga::num * 80 / 100 / 1000 / blocksize / 8;
+        if (session->adaptive && session->adaptive->enabled() && session->adaptive->target_bitrate_kbps() > 0) {
+          const double target_bps = static_cast<double>(session->adaptive->target_bitrate_kbps()) * 1000.0;
+          const double with_fec_bps = target_bps * (1.0 + static_cast<double>(fecPercentage) / 100.0);
+          // Allow 1.35x burst headroom (floor 20 Mbps) and cap frame spread so latency stays bounded.
+          const double total_packets = std::max<double>(1.0, static_cast<double>(payload.size() + blocksize - 1) / blocksize * (1.0 + fecPercentage / 100.0));
+          const double max_spread_ms = std::clamp(1000.0 / std::max(1, session->config.monitor.framerate), 8.0, 25.0);
+          const double min_packets_per_ms = total_packets / max_spread_ms;
+          const double paced_bps = std::max(20'000'000.0, with_fec_bps * 1.35);
+          const double budget_packets_per_ms = paced_bps / 1000.0 / (blocksize * 8.0);
+          ratecontrol_packets_in_1ms = std::max<size_t>(1, static_cast<size_t>(std::ceil(std::max(budget_packets_per_ms, min_packets_per_ms))));
+        }
 
         // Send less than 64K in a single batch.
         // On Windows, batches above 64K seem to bypass SO_SNDBUF regardless of its size,
@@ -1993,8 +2130,14 @@ namespace stream {
         // unusually small packet size.
         // Generic Segmentation Offload on Linux can't do more than 64.
         send_batch_size = std::min<size_t>(64, send_batch_size);
+        // When adaptive streaming is enabled, cap batch size to the per-ms packet budget so frames
+        // are actually paced instead of bursting up to 64 packets into a wireless queue at once.
+        if (session->adaptive && session->adaptive->enabled()) {
+          send_batch_size = std::min(send_batch_size, ratecontrol_packets_in_1ms);
+        }
 
-        // Don't ignore the last ratecontrol group of the previous frame
+        // Don't ignore the last ratecontrol group of the previous frame (isolated per session).
+        auto &ratecontrol_next_frame_start = session->video.ratecontrol_next_frame_start;
         auto ratecontrol_frame_start = std::max(ratecontrol_next_frame_start, std::chrono::steady_clock::now());
 
         size_t ratecontrol_frame_packets_sent = 0;
@@ -2518,6 +2661,31 @@ namespace stream {
       return session.client_cert;
     }
 
+    video::rate_control_target_t current_rate_target(session_t &session) {
+      if (!session.adaptive || !session.adaptive->enabled()) {
+        return {};
+      }
+      const auto target = session.adaptive->current_rate_target();
+      return {
+        .bitrate_kbps = target.bitrate_kbps,
+        .base_bitrate_kbps = target.base_bitrate_kbps,
+        .min_bitrate_kbps = target.min_bitrate_kbps,
+        .congested = target.congested,
+      };
+    }
+
+    void on_encoder_reinit(session_t &session) {
+      if (session.adaptive) {
+        session.adaptive->on_encoder_reinit();
+      }
+    }
+
+    void on_idr_emitted(session_t &session) {
+      if (session.adaptive) {
+        session.adaptive->on_idr_emitted(std::chrono::steady_clock::now());
+      }
+    }
+
     /**
      * @brief Stop the active streaming session and prevent new packets from being queued.
      */
@@ -2558,7 +2726,7 @@ namespace stream {
       session.controlEnd.view();
       // Reset input on session stop to avoid stuck repeated keys
       BOOST_LOG(debug) << "Resetting Input..."sv;
-      input::reset(session.input);
+      input::reset(session.input, session.mail);
 
       // If this is the last session, invoke the platform callbacks
       if (--running_sessions == 0) {
@@ -2587,13 +2755,13 @@ namespace stream {
      * @brief Start the audio, video, and control workers for a streaming session.
      */
     int start(session_t &session, const std::string &addr_string) {
-      session.input = input::alloc(session.mail, session.input_session_id);
-
       session.broadcast_ref = broadcast.ref();
       if (!session.broadcast_ref) {
         return -1;
       }
 
+      const auto addr = boost::asio::ip::make_address(addr_string);
+      session.input = input::alloc(session.mail, session.input_session_id, running_sessions == 0, session.config.gcmap);
       session.control.expected_peer_address = addr_string;
       BOOST_LOG(debug) << "Expecting incoming session connections from "sv << addr_string;
 
@@ -2603,7 +2771,6 @@ namespace stream {
         session.broadcast_ref->control_server._sessions->push_back(&session);
       }
 
-      auto addr = boost::asio::ip::make_address(addr_string);
       session.video.peer.address(addr);
       session.video.peer.port(0);
 
@@ -2642,6 +2809,7 @@ namespace stream {
       session->input_session_id = launch_session.client_cert.empty() ? launch_session.unique_id : launch_session.client_cert;
 
       session->config = config;
+      session->config.gcmap = launch_session.gcmap;
 
       session->control.connect_data = launch_session.control_connect_data;
       session->control.feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
@@ -2654,6 +2822,21 @@ namespace stream {
 
       session->video.idr_events = mail->event<bool>(mail::idr);
       session->video.invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
+      session->video.rate_control_events = mail->event<video::rate_control_target_t>(mail::rate_control);
+
+      const int effective_bitrate_kbps = config::video.max_bitrate > 0
+                                           ? std::min(config.monitor.bitrate, config::video.max_bitrate)
+                                           : config.monitor.bitrate;
+      const auto adaptive_mode = static_cast<adaptive_mode_e>(std::clamp(config::stream.adaptive_streaming, 0, 2));
+      session->adaptive = std::make_shared<adaptive_controller_t>(adaptive_config_t {
+        .mode = adaptive_mode,
+        .base_bitrate_kbps = effective_bitrate_kbps,
+        .min_bitrate_kbps = config::stream.adaptive_min_bitrate,
+        .base_fec_pct = config::stream.fec_percentage,
+        .fec_min_pct = config::stream.adaptive_fec_min,
+        .fec_max_pct = config::stream.adaptive_fec_max,
+        .idr_cooldown_ms = config::stream.adaptive_idr_cooldown_ms,
+      });
       session->video.lowseq = 0;
       session->video.ping_payload = launch_session.av_ping_payload;
       if (config.encryptionFlagsEnabled & SS_ENC_VIDEO) {
